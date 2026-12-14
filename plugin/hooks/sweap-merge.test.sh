@@ -274,6 +274,7 @@ case "$sub" in
         # tick that wrote between a reader's snapshot and its claim (the rerun
         # verb's stale-snapshot case). A spec file, because the filter has
         # spaces and brackets and the test env list is word-split.
+        case "$*" in *statusCheckRollup*) [ -z "${GH_ROLLUP_FAIL:-}" ] || { printf 'gh: HTTP 502\n' >&2; exit 1; } ;; esac
         if [ -n "${GH_MUTATE_STATE:-}" ] && [ -f "$GH_MUTATE_STATE" ]; then
           mf="$(head -1 "$GH_MUTATE_STATE")"; mfilter="$(tail -n +2 "$GH_MUTATE_STATE")"
           if [ -f "$mf" ]; then jq "$mfilter" "$mf" >"$mf.mut" && mv "$mf.mut" "$mf"; fi
@@ -340,6 +341,11 @@ case "$sub" in
           echo "$n" >"$fix/runs.seq/n"; cat "$fix/runs.seq/$n.json"
         elif [ "$page" -gt 1 ]; then echo '{"total_count":0,"workflow_runs":[]}'
         else cat "$fix/runs.json"; fi ;;
+      */actions/runs/[0-9]*)   # one run by id (the rollup lookup)
+        [ -z "${GH_RUN_FAIL:-}" ] || { printf 'gh: HTTP 502\n' >&2; exit 1; }
+        f="$fix/run.${path##*/}.json"
+        [ -f "$f" ] || { printf 'gh: Not Found (HTTP 404)\n' >&2; exit 1; }
+        cat "$f" ;;
       *) printf 'stub gh: unhandled api %s\n' "$path" >&2; exit 1 ;;
     esac ;;
   *) printf 'stub gh: unhandled %s\n' "$sub" >&2; exit 1 ;;
@@ -351,7 +357,7 @@ chmod +x "$STUB_BIN/gh"
 # The driver runs the gate and the post-merge hooks under `env -i` (pinned PATH +
 # allowlist); the stub gh's and the fake hooks' knobs reach them only through
 # this test-seam passthrough list (sentinel-gated).
-HOOK_PASS="GH_FIX GH_LOG GH_STUB_SLEEP GH_MERGE GH_RERUN GH_RERUN_FAIL_ID GH_MUTATE_STATE GH_PRLIST_MERGED GH_BEHIND GH_BASE_SHA GH_BASE_MSG PM_LOG PM_RED PM_CTX GATE_IN GATE_CWD_FILE GATE_ENV_FILE FAKE_GATE FAKE_GATE_REASON"
+HOOK_PASS="GH_FIX GH_LOG GH_RUN_FAIL GH_ROLLUP_FAIL GH_STUB_SLEEP GH_MERGE GH_RERUN GH_RERUN_FAIL_ID GH_MUTATE_STATE GH_PRLIST_MERGED GH_BEHIND GH_BASE_SHA GH_BASE_MSG PM_LOG PM_RED PM_CTX GATE_IN GATE_CWD_FILE GATE_ENV_FILE FAKE_GATE FAKE_GATE_REASON"
 FIX=""
 write_pr() {   # write_pr [file] [state] [head] [rollup: green|failure]
   local f="${1:-pr.json}" st="${2:-OPEN}" h="${3:-$HEAD1}" roll="${4:-green}" mc="null" rollup
@@ -392,6 +398,14 @@ runs_doc() {   # runs_doc <total> obj...  -> JSON document on stdout
   printf ']}\n'
 }
 write_runs() { runs_doc "$#" "$@" >"$FIX/runs.json"; }
+# rollup_run <id> <run object>: a run GitHub lists under the PR's checks (and
+# answers by id) but leaves out of the head_sha listing
+rollup_run() {
+  printf '%s\n' "$2" >"$FIX/run.$1.json"
+  jq -c --arg u "https://github.com/o/r/actions/runs/$1/job/9$1" \
+    '.statusCheckRollup += [{"__typename":"CheckRun","name":"j","status":"IN_PROGRESS","conclusion":"","detailsUrl":$u}]' \
+    "$FIX/pr.json" >"$FIX/pr.json.t" && mv "$FIX/pr.json.t" "$FIX/pr.json"
+}
 all_green() { write_runs "$(run 101 "$CI" completed success)" "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"; }
 
 newcase() {   # newcase <name>: fresh fixtures (all green by default) + fresh state dir
@@ -538,8 +552,83 @@ newcase s-missing
 write_runs
 drive tick "$PR"; expect "§6 no run, before appear_deadline => missing" missing "no run yet"
 check "§6 appear_deadline = max(committedDate, arm_at) + 300 (arm 120 s after the commit => arm_at + 300)" [ "$(state .appear_deadline)" = "$((NOW + 300))" ]
-TNOW=$((NOW + 301)) drive tick "$PR"; expect "§6 no run, after appear_deadline => failed: missing <path>" failed "missing .github/workflows/"
+TNOW=$((NOW + 301)) drive tick "$PR"; expect "§6 no run anywhere, after appear_deadline => timed_out: no run registered" timed_out "no run registered for"
+check "§6 ...and the reason does not read as a gate (no 'missing', no .github path)" ! contains "$OUT" ".github" -- ! contains "$OUT" "missing"
 check "deadline survived re-invocation (appear_deadline unchanged)" [ "$(state .appear_deadline)" = "$((NOW + 300))" ]
+TNOW=$((NOW + 302)) drive tick "$PR"; expect "§6 the next tick re-arms with a fresh window instead of repeating the verdict" missing "no run yet"
+check "§6 ...appear_deadline = the re-arm + 300" [ "$(state .appear_deadline)" = "$((NOW + 302 + 300))" ]
+all_green; write_pr pr.after.json MERGED
+TNOW=$((NOW + 400)) drive tick "$PR"; expect "§6 ...and a run that registers late is then merged" merged
+
+# A late workflow never outranks one that is still running: the wait goes on.
+newcase s-missing-while-pending
+write_runs "$(run 101 "$CI" in_progress null)" "$(run 102 "$AG" completed success)"
+drive tick "$PR"; expect "§6 one run pending, one not registered => pending" pending
+TNOW=$((NOW + 301)) drive tick "$PR"; expect "§6 ...still pending past appear_deadline while another run is going" pending in_progress
+write_runs "$(run 101 "$CI" completed success)" "$(run 102 "$AG" completed success)"
+TNOW=$((NOW + 600)) drive tick "$PR"; expect "§6 ...and never green without it => timed_out" timed_out "no run registered for claude-review.yml"
+check "§6 ...nothing was merged" [ "$(merges_in_log)" = 0 ]
+write_runs "$(run 101 "$CI" completed failure)" "$(run 102 "$AG" completed success)"
+TNOW=$((NOW + 601)) drive tick "$PR"; expect "§6 ...a red run is still reported first" failed "ci.yml failure"
+
+# GitHub's head_sha listing can leave out a run that exists (consumer A PRs 645
+# and 651, 2026-12: created before the watch was armed, absent 5 min later).
+# The PR's own checks name it; it is read by id and counted like a listed one.
+newcase s-listing-omits-run
+write_runs "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
+rollup_run 101 "$(run 101 "$CI" in_progress null)"
+drive tick "$PR"; expect "§6 a run only the PR's checks name => pending, not missing" pending "ci.yml in_progress"
+TNOW=$((NOW + 301)) drive tick "$PR"; expect "§6 ...and past appear_deadline too" pending "ci.yml in_progress"
+printf '%s\n' "$(run 101 "$CI" completed failure)" >"$FIX/run.101.json"
+TNOW=$((NOW + 302)) drive tick "$PR"; expect "§6 ...its failure is a failure" failed "ci.yml failure"
+newcase s-listing-omits-green-run
+write_runs "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
+rollup_run 101 "$(run 101 "$CI" completed success)"; write_pr pr.after.json MERGED
+drive tick "$PR"; expect "§6 ...its success counts toward green" merged
+newcase s-rollup-other-head
+write_runs "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
+rollup_run 101 "$(run 101 "$CI" completed success | sed "s/$HEAD1/deadbeef/")"
+drive tick "$PR"; expect "§6 a run of ANOTHER head named by the checks is never counted" missing "no run yet"
+check "§6 ...nothing was merged" [ "$(merges_in_log)" = 0 ]
+newcase s-rollup-other-event
+write_runs "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
+rollup_run 101 "$(EVT=push run 101 "$CI" completed success)"
+drive tick "$PR"; expect "§6 a push run named by the checks never stands in for the pull_request run" missing "no run yet"
+newcase s-rollup-unreadable
+write_runs "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
+rollup_run 101 "$(run 101 "$CI" completed success)"; rm -f "$FIX/run.101.json"
+drive tick "$PR"; expect "§6 a run the checks name but GitHub no longer has (404) is no run" missing "no run yet"
+
+# A lookup that FAILED is not "no run": past the deadline it retries, so it
+# neither ends the watch on a run that is going nor hides a red one.
+for knob in GH_RUN_FAIL GH_ROLLUP_FAIL; do
+  newcase "s-lookup-fails-$knob"
+  write_runs "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
+  rollup_run 101 "$(run 101 "$CI" completed failure)"
+  XENV="$knob=1" drive tick "$PR"   # arms inside the window
+  XENV="$knob=1" TNOW=$((NOW + 301)) drive tick "$PR"; expect "§6 $knob past appear_deadline => keeps waiting, says why" missing "HTTP 502"
+  XENV="" TNOW=$((NOW + 302)) drive tick "$PR"; expect "§6 ...and the red run is seen once the call works" failed "ci.yml failure"
+done
+newcase s-rollup-other-pr
+write_runs "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
+rollup_run 101 "$(run 101 "$CI" completed success 1 "$RUN_CREATED" "$RUN_STARTED" 99)"
+drive tick "$PR"; expect "§6 a run of ANOTHER PR on the same head is never counted" missing "no run yet"
+newcase s-rollup-fields
+write_runs "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
+rollup_run 101 "$(run 101 "$CI" in_progress null 2 2026-08-25T10:01:30Z 2026-08-25T10:01:40Z)"
+drive tick "$PR"
+check "§6 a looked-up run keeps its attempt and times" [ "$(state ".observed[\"$CI\"] | [.attempt, .created_at, .run_started_at] | join(\" \")")" = "2 2026-08-25T10:01:30Z 2026-08-25T10:01:40Z" ]
+check "§6 a listed run is never read again by id" ! grep -qE 'actions/runs/(102|103)$' "$FIX/gh.log"
+newcase s-rollup-cap
+write_runs "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
+n=200; while [ "$n" -lt 225 ]; do rollup_run "$n" "$(run "$n" "$CI" completed success | sed "s/$HEAD1/deadbeef/")"; n=$((n + 1)); done
+rollup_run 999 "$(run 999 "$CI" in_progress null)"
+drive tick "$PR"; expect "§6 25 old runs in the checks: the newest is read first" pending "ci.yml in_progress"
+check "§6 ...and at most 20 are read" [ "$(grep -cE 'actions/runs/[0-9]+$' "$FIX/gh.log")" = 20 ]
+newcase s-rearm-outage
+write_runs; drive tick "$PR"; TNOW=$((NOW + 301)) drive tick "$PR"; expect "§6 no run => timed_out (setup)" timed_out
+echo '{}' >"$FIX/pr.json"
+TNOW=$((NOW + 302)) drive tick "$PR"; expect "§6 an API outage on the re-armed tick does not repeat the old verdict" missing "no head/base"
 newcase s-missing-old-commit
 write_runs
 TNOW=$((T0 + 7200)) drive tick "$PR"; expect "§6 committedDate hours old (commit-then-push-later) + no runs yet => missing, not failed" missing "no run yet"
@@ -1184,7 +1273,7 @@ check "merge: superseded resets merge_attempts" [ "$(state .merge_attempts)" = 0
 
 newcase m-landed-still-open
 # the merge call errors but lands; GitHub still says OPEN, and the base's tip is
-# this PR's own squash commit (consumer PR #474): never "behind; rebase"
+# this PR's own squash commit (consumer PR 474): never "behind"
 write_pr pr.after.json OPEN "$HEAD1"
 XENV="GH_MERGE=fail" drive tick "$PR"; expect "merge: lands but reports an error, PR still open => pending" pending "did not land"
 XENV="GH_BEHIND=1 GH_BASE_MSG=feat(x):_the_change_(#$PR)" drive tick "$PR"
@@ -1522,9 +1611,9 @@ check "rerun: state pending => refused, nothing written" [ "$RC" = 1 ] -- word_i
 newcase r-failed-not-completed
 write_runs
 drive tick "$PR"; expect "rerun: no runs yet => missing (arms the appear deadline)" missing
-TNOW=$((NOW + 301)) drive tick "$PR"; expect "rerun: missing past appear_deadline => failed" failed "missing"
+TNOW=$((NOW + 301)) drive tick "$PR"; expect "rerun: no run past appear_deadline => timed_out" timed_out "no run registered"
 drive rerun "$PR" --reason "flake"
-check "rerun: failed without a completed failure run => refused (nothing to rerun)" [ "$RC" = 1 ] -- word_is refused -- contains "$OUT" "without a completed 'failure' run" -- [ "$(reruns_in_log)" = 0 ]
+check "rerun: no run registered => refused (nothing to rerun)" [ "$RC" = 1 ] -- word_is refused -- contains "$OUT" "'timed_out', not failed" -- [ "$(reruns_in_log)" = 0 ]
 newcase r-cancelled
 write_runs "$(run 101 "$CI" completed cancelled)" "$(run 102 "$AG" completed success)" "$(run 103 "$CR" completed success)"
 drive tick "$PR"; expect "rerun: cancelled => failed" failed cancelled

@@ -121,7 +121,7 @@ pull_request` whose `pull_requests[]`, when non-empty, contains `<pr>`. Per
 | observation | state |
 |---|---|
 | a path ∈ E with no run, `now < appear_deadline` | `missing` |
-| a path ∈ E with no run, after `appear_deadline` | `failed: missing <path>` |
+| a path ∈ E with no run, after `appear_deadline` | `timed_out: no run registered for <file>` (since 0.48.0; was `failed: missing <path>`) |
 | run `status ∈ {queued, in_progress}`, `now < complete_deadline` | `pending` |
 | run `status ∈ {queued, in_progress}`, after `complete_deadline` | `timed_out` |
 | run `status ∈ {waiting, action_required, requested, pending}`, or `completed` with `conclusion == action_required` | `attended: <path> needs approval` |
@@ -151,7 +151,7 @@ Deadlines (E8) are anchored to GitHub time, not poller liveness:
 `committedDate` (from `gh pr view --json commits`, last commit) is the
 *commit* time, not the push: a commit tested locally for an hour and pushed
 just before `watch` starts has no run for a few seconds, and that is
-`missing`, not `failed missing <path>` — so the anchor is never earlier than
+`missing`, not a verdict — so the anchor is never earlier than
 the moment the driver armed. `complete_deadline` = newest expected run's
 `run_started_at` (else arm time) + max(40 min, 2 × longest `timeout-minutes`
 in E's files).

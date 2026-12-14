@@ -373,8 +373,8 @@ else bad "d3) empty rollup -> deny-recoverable" "out: $out"; fi
 
 # (d4) green checks but branch BEHIND base -> DENY (stale green; combined state unverified)
 out="$(run_gate behind 'gh pr merge 42 --squash')"
-if is_deny "$out" && printf '%s' "$(reason "$out")" | grep -q 'BEHIND'; then
-  ok "d4) behind base -> deny (rebase first)"
+if is_deny "$out" && printf '%s' "$(reason "$out")" | grep -q 'BEHIND' && ! printf '%s' "$(reason "$out")" | grep -qE 'rebase|force'; then
+  ok "d4) behind base -> deny (update first)"
 else bad "d4) behind -> deny" "out: $out"; fi
 
 # (d5) mergeStateStatus MISSING but the compare API says the head is up-to-date
@@ -396,12 +396,14 @@ else bad "d6) UNKNOWN state + compare-fresh -> allow" "unexpected stdout: $out";
 # (d7) green + mergeStateStatus CLEAN but the compare API reports behind_by=2 ->
 # DENY. This is the real-world stale-green case the probe confirmed: a free-plan
 # repo reports CLEAN while the head is actually behind base. The deny names
-# BEHIND and gives the rebase recipe against the ACTUAL base branch (main).
+# BEHIND and gives the update recipe (merge, never a force-push) against the
+# ACTUAL base branch (main).
 out="$(GH_COMPARE=2 run_gate green 'gh pr merge 42 --squash')"
 if is_deny "$out" \
    && printf '%s' "$(reason "$out")" | grep -q 'BEHIND' \
-   && printf '%s' "$(reason "$out")" | grep -q 'origin/main'; then
-  ok "d7) CLEAN but compare behind_by=2 -> deny (BEHIND, rebase origin/main)"
+   && printf '%s' "$(reason "$out")" | grep -q 'git merge --no-edit origin/main' \
+   && ! printf '%s' "$(reason "$out")" | grep -qE 'rebase|force'; then
+  ok "d7) CLEAN but compare behind_by=2 -> deny (BEHIND, merge origin/main)"
 else bad "d7) stale-green via compare -> deny" "out: $out"; fi
 
 # (d8) green + CLEAN but the compare call ERRORS -> DENY (recoverable). Freshness

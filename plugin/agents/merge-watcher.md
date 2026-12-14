@@ -44,11 +44,12 @@ last line. Then:
 | (no output — the harness timed the call out) | run the same command again; if it happens twice in a row, return `timed_out` with what `sweap-merge status <PR>` says |
 | `merged` | go to "After merged" |
 | `superseded` | the head moved (someone pushed) — run the command again |
-| `behind` | the base moved. In the worktree: `git fetch origin && git rebase origin/<base>`; if it applies cleanly, push the branch (plain `git push --force-with-lease origin <branch>`, on its own line, nothing else in the call), then run the command again. If the rebase conflicts, `git rebase --abort` and return `behind` with the conflicting files |
+| `behind` | the base moved. In the worktree: `git fetch origin && git merge --ff-only origin/<branch> && git merge --no-edit origin/<base>` (the first merge picks up a push you did not make); if it merges cleanly, push the branch (plain `git push origin <branch>`, on its own line, nothing else in the call), then run the command again. Merge, never rebase: a rebased branch needs a force-push, which Claude Code's auto mode refuses more often than not, and the PR is squashed anyway. If a merge conflicts or fails, `git merge --abort` (when one is in progress) and return `behind` with the conflicting files or git's reason; the same if the push is rejected |
 | `attended` | GitHub reported `waiting` or `action_required` (a queued run is reported `pending` since sweap 0.31.0, so this is rarer than it was — but verify before you believe it). Check: `gh run list --branch <branch> --json status,conclusion,name --limit 10` and `gh api repos/{owner}/{repo}/actions/runners --jq '.runners[] | {name,status,busy}'`. If the newest run is `queued`/`pending`/`in_progress` or every runner is `online` and `busy`, it is queueing: wait 120 s (`sleep 120` inside the call) and tick again. Only when a run reports `waiting`/`action_required` and nothing is queued is it a real hold — return `attended` |
 | `held-by:<owner>` | another watcher holds the lease. `sleep 150`, then tick ONCE more. If it is still held, return `held-by` with the owner |
 | `failed` | go to "On failed" |
-| `timed_out` / `undecidable` | return the word and the driver's reason verbatim. For every `timed_out`, run the fleet check above once before returning and set `class: fleet-down` when it says so |
+| `timed_out` with `no run registered for …` | GitHub has not created that workflow's run yet, which can take half an hour. Run the fleet check above once; on `fleet-down` return as below. Otherwise run the same command again (each tick waits a fresh five minutes), up to 5 more times; still the same: return `timed_out` with the reason, and say that half an hour passed, so the run may never come (GitHub missed the push, or the branch changed that workflow's triggers): a new push usually starts it |
+| any other `timed_out` / `undecidable` | return the word and the driver's reason verbatim. For every `timed_out`, run the fleet check above once before returning and set `class: fleet-down` when it says so |
 
 Never make more than 40 tick calls in one dispatch (about six hours): return
 `timed_out` with what you saw instead. Never hand-roll the wait with your own `gh` polling
@@ -72,8 +73,12 @@ Then decide, in this order:
    `class: gate` and the reason verbatim.
 2. The run was `cancelled` or `timed_out` with ZERO failing assertions in
    the log (a job that ended at exactly its `timeout-minutes`, 15m0s or
-   1h0m0s): runner starvation, not a defect. `sweap-merge rerun` refuses a
-   cancelled run, so do not try it. Return `failed` with `class: starved`.
+   1h0m0s): runner starvation, not a defect. First search the log for a test
+   marked failed: a cancel can cut the summary that names it, and that is a red
+   (step 4). `sweap-merge rerun` refuses a cancelled run, so do not try it.
+   Return `failed` with `class: starved`, and put in `failure` the job, its
+   limit, and how long that job took the last time it succeeded on any branch:
+   a job close to its limit needs a higher limit, not another try.
 3. The same workflow is red on the BASE branch too (`gh run list --branch
    <base> --limit 3 --json conclusion,name`): the driver will refuse a rerun
    while the base is red. Return `failed` with `class: base-red`.

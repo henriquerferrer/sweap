@@ -25,6 +25,13 @@ touch any other status. A `[blocked]` item is a *question* awaiting a
    transitively depend on it and are not yet done. That number is the reason to
    do it now rather than later; say it plainly and once.
 
+   **When the hand-off is the release itself** (it puts merged work in front of
+   real users) and its milestone has no record in `<backlog.dir>audits/`, say that
+   first: this hand-off is what keeps the milestone incomplete, so waiting for
+   completion means auditing after the release. Offer to run
+   `/sweap:milestone-audit <M>` now (the playbook's "If you audit early
+   anyway"). Their call; a "no" is fine.
+
 2. **Walk the steps.** Take the `## Hand-off` steps one at a time. **Do every
    part an agent legitimately can** — write the config file or `.env` line once
    they paste a value, run the verification command, open the right page, check

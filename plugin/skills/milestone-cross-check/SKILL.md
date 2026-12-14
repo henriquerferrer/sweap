@@ -29,7 +29,8 @@ check against —
   `roadmap/`; the item schema lives in the playbook's "Backlog format" section),
 - the project's role/permission definitions (the actual role/permission matrix),
 - the shipped data model and prior specs (the entities the new milestone
-  interacts with).
+  interacts with),
+- the committed test suite (lens 6 greps it).
 
 ## The lens — check every item against each
 
@@ -65,7 +66,13 @@ check against —
    does any AC, Interfaces line or stated limit contradict another — or itself —
    within the same item? (An AC required the form to report a failed send while
    the item's Interfaces ran the send after the response and forbade telling
-   real addresses from unknown ones; it blocked a run until answered.)
+   real addresses from unknown ones; it blocked a run until answered.) And does
+   a committed test assert the behavior this item changes? Grep the tests for
+   the functions, routes and copy its Surface names: an implementer may not
+   rewrite a test the item never mentions, so each conflict blocks the run until
+   the human answers (four blocks on three items in one milestone). List each as
+   `<test path>: <what it asserts>` and ask whether it may change; permission is
+   the human's to give, and the answer goes in the item.
 7. **Scope tiering.** Is anything marked core (P0 / `[todo]`) that is really
    cuttable (should be split to a later item), or vice versa? Over-scoped first
    items break the 10–25-turn budget.
@@ -74,7 +81,8 @@ check against —
    metrics suite; just a sanity check that the milestone has a point.
 9. **Human dependencies & hand-offs.** Does any item assume something no agent
    can produce — a credential, an account or paid subscription, a live domain,
-   hardware, a legal identity, a third-party approval, a taste call? For each:
+   hardware, a legal identity, a third-party approval, a taste call — or a change
+   under `.github/`, which an unattended implementer may not make? For each:
    is it its own `status: attended` item file with a `handoff:` task, or did it
    evaporate into an `- **Out of scope:**` bullet? An exclusion written *because
    it needs a human* is a deletion, not a hand-off — invisible to lint, the

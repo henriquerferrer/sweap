@@ -852,6 +852,39 @@ sm_fetch_runs() {
   return 0
 }
 
+# sm_supplement_runs <head>: add to SM_RUNS_FILE the runs the PR's own checks
+# name and the head_sha listing left out. GitHub's listing can omit a run that
+# exists: a consumer's PRs 645 and 651 (2026-12) had runs created before the
+# watch was armed, in_progress in `gh pr checks`, and still absent from the
+# listing five minutes later. Each run is read by id and kept only when its
+# head_sha is this head, so a run is as pinned as a listed one; event and PR
+# number are judged by the same filter. Newest ids first: the cap bounds the
+# calls on a PR whose checks name many old runs. Returns 0 when a run was added,
+# 1 when there is none to add, 2 when a call FAILED: the caller then retries, as
+# for any other API error, because "no run" on a failed lookup would end the
+# watch on a run that is going, or hide a red one.
+sm_supplement_runs() {
+  local head="$1" id ids added=1
+  sm_gh pr view "$SM_PR" --json statusCheckRollup || return 2
+  ids="$(printf '%s' "$BR_OUT" | "$SM_JQ" -r --slurpfile r "$SM_RUNS_FILE" '
+          ([ $r[0][].id | tostring ]) as $have
+          | [ (.statusCheckRollup // [])[] | (.detailsUrl // "") | capture("/actions/runs/(?<id>[0-9]+)") | .id ]
+          | unique | map(select(. as $i | ($have | index($i)) == null)) | sort_by(tonumber) | reverse | .[:20][]' 2>/dev/null)" || return 2
+  for id in $ids; do
+    if ! sm_gh api "repos/{owner}/{repo}/actions/runs/$id"; then
+      printf '%s' "$SM_GH_ERR" | grep -qE 'HTTP 404|Not Found' && continue   # deleted: not a run any more
+      rm -f "$SM_RUNS_FILE.sup"; return 2
+    fi
+    printf '%s' "$BR_OUT" | "$SM_JQ" -c --arg h "$head" --slurpfile r "$SM_RUNS_FILE" '
+          select(.head_sha == $h)
+          | $r[0] + [{id, name, path, event, status, conclusion, run_attempt, created_at, run_started_at, pull_requests}]' \
+      >"$SM_RUNS_FILE.sup" 2>/dev/null
+    if [ -s "$SM_RUNS_FILE.sup" ]; then mv -f "$SM_RUNS_FILE.sup" "$SM_RUNS_FILE" && added=0; fi
+  done
+  rm -f "$SM_RUNS_FILE.sup"
+  return "$added"
+}
+
 SM_JQ_EVAL='
 def prfilter:
   select((.event // "") == "pull_request")
@@ -874,7 +907,7 @@ def classify:
    + [ $expected[] as $p
        | if ($headfiles | index($p)) == null then {s:"failed", r:"\($p) removed on head"}
          elif $observed[$p] == null then
-           (if ($now|tonumber) < ($appear|tonumber) then {s:"missing", r:"\($p) has no run yet"} else {s:"failed", r:"missing \($p)"} end)
+           (if ($now|tonumber) < ($appear|tonumber) then {s:"missing", r:"\($p) has no run yet"} else {s:"timed_out", r:"no run registered for \($p | split("/") | last)"} end)
          else ($observed[$p] | classify) as $c
            | ($observed[$p]) as $o
            | ([ $stale[] | select(.run_id == $o.run_id and ($o.attempt // 1) <= (.attempt // 1)) ] | first) as $st
@@ -891,14 +924,19 @@ def classify:
        | if $c.s == "green" then $c
          elif $c.s == "pending" then {s:"pending", r:"\(.path) \($c.r) (not on base)"}
          else {s:"failed", r:"\(.path) \($c.r) (not on base)"} end ]) as $rows
-| (["failed","attended","pending","missing"] | map(. as $s | ($rows | map(select(.s == $s)) | first) // empty) | first) as $top
-| {state: ($top.s // "green"), reason: ($top.r // "all expected runs succeeded"),
+| ([ $rows[] | select(.s == "missing" or .s == "timed_out") ] | length) as $absent
+| (["failed","attended","pending","timed_out","missing"] | map(. as $s | ($rows | map(select(.s == $s)) | first) // empty) | first) as $top
+| {absent: $absent, state: ($top.s // "green"), reason: ($top.r // "all expected runs succeeded"),
    observed: $observed,
    newest_started: ([ $newest[] | .path as $p | select(($expected | index($p)) != null) | .run_started_at // empty ] | max // "")}
 '
 
 # sm_evaluate <expected-json-array> <headfiles-json-array> <appear_deadline>:
-# EV_STATE, EV_REASON, EV_OBSERVED (json), EV_NEWEST_STARTED (iso or empty).
+# EV_STATE, EV_REASON, EV_OBSERVED (json), EV_NEWEST_STARTED (iso or empty),
+# EV_ABSENT (how many expected workflows have no run). Past <appear_deadline> an
+# absent run is `timed_out`, never `failed`: the file is there, GitHub has not
+# created the run, and the next tick re-arms. It ranks below `pending`, so the
+# wait goes on while any other run is still going.
 # $stale = the runs every hand `rerun` ISSUED on the current head ({path,
 # run_id, attempt} as they were when rerun; one entry per verb call, so all
 # entries for the head are unioned): a listing that still shows that attempt as
@@ -918,6 +956,7 @@ sm_evaluate() {
   EV_REASON="$(printf '%s' "$out" | "$SM_JQ" -r .reason)"
   EV_OBSERVED="$(printf '%s' "$out" | "$SM_JQ" -c .observed)"
   EV_NEWEST_STARTED="$(printf '%s' "$out" | "$SM_JQ" -r .newest_started)"
+  EV_ABSENT="$(printf '%s' "$out" | "$SM_JQ" -r .absent)"
   return 0
 }
 
@@ -1112,7 +1151,7 @@ sm_merge_step() {   # from green: verdict → gate → merging → pinned merge 
 sm_tick() {
   local budget="$1" iter=0
   local head base base_sha behind stored_head stored_base_sha commit_date arm_at appear complete window
-  local expected_json headfiles run_started
+  local expected_json headfiles run_started sup
   SM_DEADLINE=$(( $(sm_real_now) + budget ))
   sm_state_read
   sm_primary_check || sm_finish failed "$SM_REASON"
@@ -1137,8 +1176,9 @@ sm_tick() {
       # runner fleet came back. Without this the state kept its old clocks and
       # every later watch reported the same passed deadline within seconds
       # (consumer PR #407/#408, 2026-09-24 20:39Z). Bounded by the caller: each new
-      # watch gets exactly one fresh window.
-      sm_disarm
+      # watch gets exactly one fresh window. The word goes back to `missing` too:
+      # an API outage during this tick must not print the OLD verdict again.
+      sm_disarm; sm_set '.state = "missing"'; SM_STATE="missing"
       ;;
   esac
   if [ "$SM_STATE" = "merged" ]; then
@@ -1235,7 +1275,7 @@ sm_tick() {
     fi
     # A merge this driver issued can land while its call reports an error and
     # GitHub still says the PR is OPEN for a few seconds; the base then holds
-    # the PR's own squash commit, and "behind; rebase" was the wrong word for a
+    # the PR's own squash commit, and "behind" was the wrong word for a
     # merged PR (consumer PR #474, 2026-10-08). After a merge attempt, a base
     # tip titled "... (#<this PR>)" is that commit: wait for GitHub to catch up.
     if [ "$behind" -gt 0 ] \
@@ -1249,7 +1289,7 @@ sm_tick() {
     fi
     if [ "$behind" -gt 0 ]; then
       sm_set '.base_sha = $s' --arg s "$base_sha"
-      sm_transition behind "head is behind $base by $behind commit(s); rebase"
+      sm_transition behind "head is behind $base by $behind commit(s); merge $base into the branch"
       sm_finish behind "$SM_REASON"
     fi
 
@@ -1310,6 +1350,16 @@ sm_tick() {
       if [ "$SM_MAX_ITER" -gt 0 ] && [ "$iter" -ge "$SM_MAX_ITER" ]; then break; fi
       sm_sleep backoff || break
       continue
+    fi
+    if [ "$EV_ABSENT" != "0" ]; then
+      sm_supplement_runs "$head"; sup=$?
+      if [ "$sup" = 0 ]; then sm_evaluate "$expected_json" "$headfiles" "$appear" || sup=2; fi
+      if [ "$sup" = 2 ]; then
+        SM_REASON="${SM_GH_ERR:-run lookup failed}"; sm_lease_renew || sm_finish failed "$SM_REASON"
+        if [ "$SM_MAX_ITER" -gt 0 ] && [ "$iter" -ge "$SM_MAX_ITER" ]; then break; fi
+        sm_sleep backoff || break
+        continue
+      fi
     fi
     arm_at="$(printf '%s' "$SM_STATE_JSON" | "$SM_JQ" -r '.arm_at // 0')"
     run_started=""
