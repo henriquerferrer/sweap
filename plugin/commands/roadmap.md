@@ -139,7 +139,10 @@ review is asked for:
    which is a deletion rather than a hand-off. An Out-of-scope bullet that
    excludes work *because it needs a human* must name the attended item it moved
    to. Give hand-offs as few dependencies as possible so they are startable on
-   day one instead of serializing the run behind one person.
+   day one instead of serializing the run behind one person. If one of them is
+   the release that puts the project in front of its users, give it
+   `launch: true` (one item per project): the board's Overview counts the steps
+   left before it, and never guesses which item it is.
    **If the milestone is UI-heavy, lock the surface contract here** — the
    cross-screen invariants every screen must share (page shell, container/card
    width system, control-height scale, sticky regions, the overlay-vs-route

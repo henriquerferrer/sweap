@@ -5,11 +5,12 @@
 // creates new files under <backlogDir>ideas/; it never modifies or deletes
 // anything, and never mutates the board or invokes the pipeline.
 import http from "node:http";
-import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildState, readConfig, writeIdea, loadItems, deriveBacklog } from "./sweap-board.lib.mjs";
+import { buildState, readConfig, writeIdea, loadItems, deriveBacklog, readMilestoneIndex, auditVerdict } from "./sweap-board.lib.mjs";
+import { buildOverview, readRecords, readBaseline, gitFacts, overviewText, headline, subline, auditWords, followupWords, asOfWords, mergedWords, checkWords, selfWords } from "./sweap-board.overview.mjs";
 import { renderPage } from "./sweap-board.page.mjs";
 
 const run = (cmd, cwd, opts = {}) => (args) => new Promise((resolve) => {
@@ -26,49 +27,110 @@ const localHost = (h) => /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(String(h || "
 // the vendored copy is what CI runs, and the plugin path can be a stale cache
 // build. `--check` is read-only against the repo (its only write is a mktemp dir
 // it removes), so this stays inside the board's read-only mandate.
-// Timed out rather than left to hang: the gate walks git history, and a wedged
-// subprocess would stall every /state.json poll behind it. A kill reads as a
-// non-zero exit with no recognisable output, which classifyAudit already calls
-// "unknown" — the card degrades to a question mark instead of a stuck page.
-export function auditRunner(projectDir, sh = run("bash", projectDir, { timeout: 10000 })) {
+// It is slow on a project with history (23-38 s on consumer A, 2026-12, and over a
+// minute while its CI runs on the same machine; the old 10 s limit killed every
+// run and the page said "did not run" for good), so
+// it runs behind the page (backgroundAudit) with a limit that only catches a
+// hang. In its own process group: killing just bash leaves its git child alive.
+export function auditRunner(projectDir, { timeoutMs = 300000, script = null } = {}) {
   const vendored = join(projectDir, ".github", "scripts", "audit-gate.sh");
-  return () => sh([
-    existsSync(vendored) ? vendored : fileURLToPath(new URL("../hooks/audit-gate.sh", import.meta.url)),
-    "--check",
-  ]);
+  const live = new Set();
+  const kill = (child) => { try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* gone */ } } };
+  const runOnce = () => new Promise((resolve) => {
+    const gate = script || (existsSync(vendored) ? vendored : fileURLToPath(new URL("../hooks/audit-gate.sh", import.meta.url)));
+    const child = spawn("bash", [gate, "--check"], { cwd: projectDir, detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    let stdout = "", killed = false, settled = false;
+    live.add(child);
+    const timer = setTimeout(() => { killed = true; kill(child); }, timeoutMs);
+    const end = (code) => { if (settled) return; settled = true; clearTimeout(timer); live.delete(child); resolve({ stdout, code: code == null ? 1 : code, killed }); };
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (c) => { if (stdout.length < 8 * 1024 * 1024) stdout += c; });
+    child.on("error", () => end(1));
+    child.on("close", end);
+  });
+  runOnce.stop = () => { for (const c of live) kill(c); };
+  return runOnce;
+}
+
+// One audit check at a time, behind the page: a poll gets the last answer (or
+// "pending") at once and never waits. It runs again only when something the gate
+// reads has moved, so a page left open costs nothing and a check that was
+// stopped is not started over and over.
+export function backgroundAudit(audit, keyOf, now = Date.now) {
+  let last = null, lastKey = null, running = false;
+  const peek = async () => {
+    const key = await keyOf();
+    if (!running && key !== lastKey) {
+      running = true;
+      Promise.resolve().then(audit).catch(() => ({ stdout: "", code: 1 }))
+        .then((r) => { last = { ...r, at: now() }; lastKey = key; running = false; });
+    }
+    return last ? { ...last, stale: key !== lastKey } : { pending: true };
+  };
+  peek.stop = () => { if (audit.stop) audit.stop(); };
+  return peek;
+}
+
+// What the gate's verdict depends on: the commit, the remote's default branch
+// (the gate reads it, so a fetch alone can change the answer), and the files.
+export function auditKey(projectDir, git) {
+  return async () => {
+    const refs = [];
+    for (const args of [["rev-parse", "HEAD"], ["for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]]) {
+      try { refs.push((await git(args)).stdout); } catch { refs.push(""); }
+    }
+    const { backlogDir } = readConfig(projectDir);
+    const stamp = (p) => { try { const s = statSync(p); return `${s.mtimeMs}:${s.size}`; } catch { return "-"; } };
+    const files = [join(projectDir, "CLAUDE.md")];
+    for (const d of [join(projectDir, backlogDir), join(projectDir, backlogDir, "audits")]) {
+      try { for (const f of readdirSync(d)) if (f.endsWith(".md")) files.push(join(d, f)); } catch { /* absent */ }
+    }
+    return refs.join("|") + files.map((f) => f + stamp(f)).join("|");
+  };
+}
+
+// The Overview: the same facts for the page and for `--summary`.
+export async function projectOverview(projectDir, { git, audit = null, headCache = new Map() }) {
+  const { backlogFile, backlogDir } = readConfig(projectDir);
+  const records = readRecords(projectDir, backlogDir);
+  const facts = await gitFacts(git, records, backlogDir, headCache);
+  return buildOverview({
+    items: loadItems(projectDir, backlogDir), index: readMilestoneIndex(projectDir, backlogFile),
+    records, baseline: readBaseline(projectDir), facts, audit,
+  });
+}
+
+// The page draws sentences, it does not write them: one wording for both readers.
+function overviewForPage(o) {
+  return { ...o, headline: headline(o), subline: subline(o), asOfWords: asOfWords(o), checkWords: checkWords(o), selfWords: o.launch && !o.launch.done ? selfWords(o) : null, rows: o.rows.map((r) => ({ ...r, auditWords: auditWords(r), followupWords: followupWords(r), mergedWords: mergedWords(r) })) };
 }
 
 // Roadmap changes stranded on branches. One implementation for three readers
 // (this board, post-merge-cleanup.sh, the stop path): hooks/stranded-roadmap.sh.
 // Read-only against the repo — it fetches nothing and only diffs refs that are
-// already local. Same timeout reasoning as the audit runner.
+// already local. Timed out rather than left to hang: a wedged subprocess would
+// stall every /state.json poll behind it.
 export function strandedRunner(projectDir, sh = run("bash", projectDir, { timeout: 10000 })) {
   return () => sh([fileURLToPath(new URL("../hooks/stranded-roadmap.sh", import.meta.url))]);
 }
 
-export function createServer({ projectDir, git = run("git", projectDir), gh = run("gh", projectDir), audit = auditRunner(projectDir), stranded = strandedRunner(projectDir), ghCacheMs = 15000, auditCacheMs = 15000 }) {
+export function createServer({ projectDir, git = run("git", projectDir, { timeout: 10000 }), gh = run("gh", projectDir), audit = auditRunner(projectDir), stranded = strandedRunner(projectDir), ghCacheMs = 15000, strandedCacheMs = 15000 }) {
   let ghCache = { key: null, at: 0, promise: null };
   const cachedGh = (args) => {
     const key = JSON.stringify(args); const now = Date.now();
     if (ghCache.key !== key || !ghCache.promise || now - ghCache.at > ghCacheMs) { ghCache = { key, at: now, promise: gh(args) }; }
     return ghCache.promise;
   };
-  // Same reason as the gh cache: the page polls every 3s and the gate walks git
-  // history. Do not let a viewer tab set the cost of the audit check.
-  let auditCache = { at: 0, promise: null };
-  const cachedAudit = () => {
-    const now = Date.now();
-    if (!auditCache.promise || now - auditCache.at > auditCacheMs) auditCache = { at: now, promise: Promise.resolve().then(audit) };
-    return auditCache.promise;
-  };
+  const peekAudit = backgroundAudit(audit, auditKey(projectDir, git));
+  const headCache = new Map();
   let strandedCache = { at: 0, promise: null };
   const cachedStranded = () => {
     const now = Date.now();
-    if (!strandedCache.promise || now - strandedCache.at > auditCacheMs) strandedCache = { at: now, promise: Promise.resolve().then(stranded) };
+    if (!strandedCache.promise || now - strandedCache.at > strandedCacheMs) strandedCache = { at: now, promise: Promise.resolve().then(stranded) };
     return strandedCache.promise;
   };
   const PAGE = renderPage();
-  return http.createServer(async (req, res) => {
+  const srv = http.createServer(async (req, res) => {
     if (req.method === "POST" && req.url === "/ideas") {
       if (!localHost(req.headers.host)) { res.writeHead(403); return res.end("forbidden"); }
       const origin = req.headers.origin;
@@ -100,13 +162,20 @@ export function createServer({ projectDir, git = run("git", projectDir), gh = ru
     try {
       if (req.url === "/" || req.url.startsWith("/index")) { res.writeHead(200, { "content-type": "text/html; charset=utf-8" }); return res.end(PAGE); }
       if (req.url.startsWith("/state.json")) {
-        const state = await buildState(projectDir, { git, gh: cachedGh, audit: cachedAudit, stranded: cachedStranded, now: Date.now() });
+        const seen = await peekAudit();   // once, so both tabs describe the same check
+        const state = await buildState(projectDir, { git, gh: cachedGh, audit: async () => seen, stranded: cachedStranded, now: Date.now() });
+        // A bug here must not take the Run tab down with it.
+        try { state.overview = overviewForPage(await projectOverview(projectDir, { git, audit: auditVerdict(seen), headCache })); }
+        catch (e) { state.overview = { error: e.message }; }
         res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
         return res.end(JSON.stringify(state));
       }
       res.writeHead(404); res.end("not found");
     } catch (e) { res.writeHead(500); res.end("error: " + e.message); }
   });
+  srv.on("close", peekAudit.stop);
+  srv.stopAudit = peekAudit.stop;
+  return srv;
 }
 
 function parseArgs(argv) {
@@ -116,6 +185,7 @@ function parseArgs(argv) {
     if (v === "--port") a.port = parseInt(argv[++i], 10);
     else if (v === "--no-open") a.open = false;
     else if (v === "--project") a.projectDir = argv[++i];
+    else if (v === "--summary") a.summary = true;
   }
   return a;
 }
@@ -166,6 +236,10 @@ const isMain = import.meta.url === `file://${process.argv[1]}`;
 if (isMain && process.argv[2] === "frontier") {
   const args = parseArgs(process.argv.slice(3));
   process.stdout.write(JSON.stringify(frontierReport(args.projectDir), null, 2) + "\n");
+} else if (isMain && process.argv.includes("--summary")) {
+  const args = parseArgs(process.argv.slice(2));
+  const git = run("git", args.projectDir, { timeout: 10000 });
+  process.stdout.write(overviewText(await projectOverview(args.projectDir, { git }), basename(args.projectDir)) + "\n");
 } else if (isMain) {
   const args = parseArgs(process.argv.slice(2).filter((a) => a !== "serve"));
   const srv = createServer({ projectDir: args.projectDir });
@@ -174,5 +248,10 @@ if (isMain && process.argv[2] === "frontier") {
   catch (e) { process.stderr.write(`sweap-board: cannot start — ${e.message}\n`); process.exit(1); }
   const url = `http://127.0.0.1:${port}/`;
   process.stdout.write(`sweap-board: ${url}  (project: ${args.projectDir})\nread-only (writes only new idea files under the roadmap ideas/ inbox) — Ctrl-C to stop\n`);
+  // The audit check runs in its own process group, so it outlives a Ctrl-C
+  // unless it is stopped here. (A SIGKILL cannot be caught: the check then runs
+  // out its own time, and it only reads.)
+  process.on("exit", srv.stopAudit);
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"]) process.on(sig, () => process.exit(0));
   if (args.open) openBrowser(url);
 }

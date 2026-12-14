@@ -399,6 +399,7 @@ trivial (this flatness is a format contract, not a style preference):
     blocked:                 # REQUIRED when blocked — the question awaiting "> ANSWER:"
     carried:                 # optional int — milestone boundaries this question has survived
     handoff:                 # REQUIRED when attended — the task the HUMAN performs
+    launch: true             # optional — the ONE item that puts the project in front of its users; the board's Overview counts what is left before it
     ---
 
     # F1.2 — <title>

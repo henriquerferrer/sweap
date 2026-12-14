@@ -1509,3 +1509,335 @@ test("frontierReport lists runnable todo items in drain order and keeps an answe
   assert.deepEqual(r.malformed, []);
   rmSync(dir, { recursive: true, force: true });
 });
+
+// --- the Overview: "where does this project stand?" ---------------------------------
+import { buildOverview, rollUp, shortName, readRecords, readBaseline, gitFacts, headline, subline, overviewText, auditWords, asOfWords, mergedWords, checkWords, selfWords } from "./sweap-board.overview.mjs";
+import { auditVerdict } from "./sweap-board.lib.mjs";
+import { auditRunner, backgroundAudit, auditKey, projectOverview } from "./sweap-board.mjs";
+const it = (id, status, extra = {}) => ({ id, title: "t " + id, status, dependsOn: [], reviewDimensions: [], lane: null, followupOf: null, blocked: null, carried: 0, handoff: null, launch: false, malformed: false, file: id + ".md", ...extra });
+const clean = { debt: [], deferred: [], integrity: [], unknown: false };
+
+test("rollUp: follow-up families land under the milestone they came from, and nothing is dropped", () => {
+  const { rows, unplaced } = rollUp([
+    it("F1.1", "done"), it("DS.2.1", "done"),
+    it("FA.1", "done", { followupOf: "F1" }),          // a family of F1
+    it("FB.1", "todo", { followupOf: "FA" }),          // a follow-up of a family
+    it("FB.2", "done", { followupOf: "FB" }),          // ...and of its own family: that edge says nothing
+    it("FC.1", "done", { followupOf: "F1.1" }),        // named by item
+    it("FD.1", "done", { followupOf: "NOPE" }),        // names nothing
+    it("FE.1", "done", { followupOf: "FF" }), it("FF.1", "done", { followupOf: "FE" }),   // a loop
+    it("F9.1", "unknown", { malformed: true }),
+  ]);
+  assert.deepEqual(rows.get("F1").own.map((i) => i.id), ["F1.1"]);
+  assert.deepEqual(rows.get("F1").followups.map((i) => i.id), ["FA.1", "FB.1", "FB.2", "FC.1"]);
+  assert.deepEqual([...rows.keys()], ["F1", "DS.2"], "no row is named after a family");
+  assert.deepEqual(unplaced.sort(), ["F9.1", "FD.1", "FE.1", "FF.1"]);
+});
+
+test("shortName takes the name off the front of a goal paragraph", () => {
+  assert.equal(shortName("Live billing (the real client ... )", "F16"), "Live billing");
+  assert.equal(shortName("Deploy: staging on every green main", "F15"), "Deploy");
+  assert.equal(shortName("", "F9"), "F9");
+});
+
+test("the launch headline counts open steps before the marked item, through milestones too, and never the item itself", () => {
+  const items = [
+    it("F1.1", "done"), it("F1.2", "todo"),
+    it("F2.1", "attended", { handoff: "buy a domain" }),
+    it("F2.2", "todo", { dependsOn: ["F2.1"] }),
+    it("F2.9", "attended", { launch: true, handoff: "go", dependsOn: ["F2.2", "F1"] }),
+    it("F3.1", "todo"), it("F3.2", "deferred"),
+  ];
+  const o = buildOverview({ items });
+  assert.deepEqual(o.launch.before.map((s) => [s.id, s.owner, s.ready]), [["F1.2", "the run", true], ["F2.1", "you", true], ["F2.2", "the run", false]]);
+  assert.equal(headline(o), "3 roadmap steps left before: t F2.9.");
+  assert.match(subline(o), /does not know what is deployed\. 1 other open item does not hold it up/);
+  for (const i of items) if (i.id !== "F2.9" && i.status !== "deferred") i.status = "done";
+  const ready = buildOverview({ items });
+  assert.equal(headline(ready), "No roadmap step is left before: t F2.9.");
+  for (const text of [overviewText(o), overviewText(ready)]) assert.doesNotMatch(text, /\b(launched|is live|ready to launch|not launched)\b/i);
+  items.find((i) => i.id === "F2.9").status = "done";
+  assert.equal(headline(buildOverview({ items })), "The launch item is done: t F2.9.");
+});
+
+test("with no marked item the Overview says it does not know, even when a title looks like a launch", () => {
+  const o = buildOverview({ items: [it("F1.1", "done"), it("F1.2", "attended", { title: "Go-live: first release", handoff: "x" })] });
+  assert.equal(o.launch, null);
+  assert.match(headline(o), /not known/);
+  assert.match(subline(o), /launch: true/);
+});
+
+test("a launch item waiting on something no file matches says so instead of counting zero", () => {
+  const o = buildOverview({ items: [it("F1.1", "attended", { launch: true, handoff: "go", dependsOn: ["F7"] })] });
+  assert.ok(o.warnings.some((w) => /depends on F7, which no item file matches/.test(w)));
+});
+
+test("audit cells: recorded, invalid, never, not yet and before-records are five different answers", () => {
+  const items = ["F1", "F2", "F3", "F4"].map((m) => it(m + ".1", "done")).concat(it("F5.1", "done"), it("F5.2", "todo"));
+  const heads = new Map([["aaaaaaa", { date: "2026-11-23", done: new Set(["F1.1"]) }]]);
+  const facts = { sha: "abc1234", date: "2026-12-13", behind: 0, dirty: 0, heads };
+  const o = buildOverview({ items, facts, baseline: ["F3"], audit: { ...clean, debt: ["F2"] }, records: [{ milestone: "F1", rangeHead: "aaaaaaa" }, { milestone: "F2", rangeHead: null }] });
+  assert.deepEqual(o.rows.map((r) => [r.id, auditWords(r), r.settled]), [
+    ["F1", "audited, code to 2026-11-23", true], ["F2", "record fails the gate", false], ["F3", "before audit records", true], ["F4", "never audited", false], ["F5", "not yet", false]]);
+  assert.match(o.warnings[0], /F2.*does not pass the gate/);
+  assert.match(o.warnings[1], /^2 merged items are in a milestone with no audit yet: F4 \(1\), F5 \(1\)\.$/);
+  // without a verdict a record is never called invalid, and the page says it was not checked
+  const blind = buildOverview({ items, facts, audit: auditVerdict({ pending: true }), records: [{ milestone: "F2", rangeHead: null }] });
+  assert.equal(auditWords(blind.rows.find((r) => r.id === "F2")), "record on file, what it covers is not known");
+  assert.equal(blind.auditCheck.state, "pending");
+});
+
+test("an item merged after the audited range keeps its milestone in view; a hand-off's flip does not", () => {
+  const heads = new Map([["aaaaaaa", { date: "2026-11-23", done: new Set(["F1.1"]) }]]);
+  const facts = { sha: null, date: null, behind: null, dirty: null, heads };
+  const rec = [{ milestone: "F1", rangeHead: "aaaaaaa" }];
+  const late = buildOverview({ items: [it("F1.1", "done"), it("F1.2", "done")], facts, records: rec });
+  assert.equal(late.rows[0].settled, false);
+  assert.ok(late.warnings.some((w) => /1 item finished or renamed since its audit/.test(w)));
+  assert.equal(buildOverview({ items: [it("F1.1", "done"), it("F1.2", "done", { handoff: "x" })], facts, records: rec }).rows[0].settled, true);
+});
+
+test("a launch item inside an unaudited milestone warns that the audit would come after it", () => {
+  const o = buildOverview({ items: [it("F1.1", "done"), it("F1.2", "attended", { launch: true, handoff: "go" })] });
+  assert.ok(o.warnings.some((w) => /\/sweap:milestone-audit F1 before it/.test(w)));
+});
+
+const gitStub = (over = {}) => {
+  const calls = [];
+  const git = async (a) => {
+    calls.push(a);
+    const key = a.find((x) => !x.startsWith("--")), ref = a.at(-1);
+    const answers = { log: "abc1234 2026-12-13\n", "rev-parse": ref === "HEAD" ? "main\n" : ref === "origin/HEAD" ? "origin/main\n" : "", "rev-list": "0\t3\n",
+      status: ' M roadmap/F1.1.md\n?? roadmap/F1.2.md\n M src/app.md\n', show: "2026-11-23\n", grep: "aaaaaaa:roadmap/F1.1.md\n", ...over };
+    return { code: answers[key] == null ? 1 : 0, stdout: answers[key] || "" };
+  };
+  return { git, calls };
+};
+const REC = [{ milestone: "F1", rangeHead: "aaaaaaa" }];
+
+test("gitFacts: what git cannot say stays unknown, and status never takes the index lock", async () => {
+  const none = await gitFacts(async () => ({ stdout: "", code: 128 }), REC, "roadmap/");
+  assert.deepEqual([none.sha, none.branch, none.base, none.ahead, none.behind, none.dirty, none.heads.size], [null, null, null, null, null, null, 0]);
+  assert.match(asOfWords({ asOf: none }), /not known/);
+  const { git, calls } = gitStub(), cache = new Map();
+  const f = await gitFacts(git, REC, "roadmap/", cache);
+  assert.equal(asOfWords({ asOf: f }), "As of abc1234 (2026-12-13) on main, 3 commits behind origin/main as last fetched, 2 roadmap files not committed.");
+  assert.deepEqual([...f.heads.get("aaaaaaa").done], ["F1.1"]);
+  await gitFacts(git, REC, "roadmap/", cache);
+  assert.equal(calls.filter((c) => c[0] === "show").length, 1, "a commit is read once");
+  assert.ok(calls.filter((c) => c.includes("status")).every((c) => c[0] === "--no-optional-locks"), "a poll must not collide with an agent's git add");
+  assert.deepEqual(calls.find((c) => c[0] === "grep").slice(-3), ["aaaaaaa", "--", "roadmap/"]);
+  assert.ok(calls.some((c) => c.join(" ") === "rev-list --left-right --count HEAD...origin/main"));
+  assert.equal((await gitFacts(gitStub({ status: " M CLAUDE.md\n M F1.1.md\n M src/a.ts\n" }).git, [], "./")).dirty, 1, "only item files count when the backlog is the repo root");
+  const lost = await gitFacts(gitStub({ "rev-list": null }).git, [], "roadmap/");
+  assert.match(asOfWords({ asOf: lost }), /how far behind origin is not known/);
+  assert.equal((await gitFacts(gitStub({ grep: null }).git, REC, "roadmap/")).heads.get("aaaaaaa").done, null, "an unreadable tree is not an empty one");
+});
+
+test("the file readers: a baseline is read the way audit-gate.sh reads it, and only a sha reaches git", () => {
+  for (const [line, want] of [["audit.baseline: [F1, F2]   # older", ["F1", "F2"]], ["audit.baseline: F1, F2", ["F1", "F2"]], ["audit.baseline: [F1 F2]", ["F1", "F2"]], ["audit.baseline:\n[F3]", []], ["audit.baseline: [F1]\naudit.baseline: [F9]", ["F1"]], ["nothing", []]]) {
+    const dir = fixture({ "CLAUDE.md": line + "\n" });
+    assert.deepEqual(readBaseline(dir), want, line);
+    rmSync(dir, { recursive: true });
+  }
+  const dir = fixture({ "roadmap/audits/F3.md": "---\nrange_head: --upload-pack=x\n---\n" });
+  assert.deepEqual(readRecords(dir, "roadmap/"), [{ milestone: "F3", rangeHead: null }]);
+  rmSync(dir, { recursive: true });
+});
+
+test("the headline never says zero when something before the launch could not be read or found", () => {
+  const go = (dependsOn) => it("F2.1", "attended", { launch: true, handoff: "go", dependsOn });
+  const bad = it("F1.2", "unknown", { malformed: true });
+  for (const [items, warn] of [
+    [[it("F1.1", "done"), bad, go(["F1"])], /F1\.2 comes before F2\.1 and cannot be read/],
+    [[it("F1.1", "done"), bad, go(["F1.2"])], /F1\.2 comes before F2\.1 and cannot be read/],
+    [[it("F1.1", "done"), go(["F7"])], /depends on F7, which no item file matches/],
+  ]) {
+    const o = buildOverview({ items });
+    assert.doesNotMatch(headline(o), /No roadmap step/);
+    assert.match(headline(o), /not fully known/);
+    assert.ok(o.warnings.some((w) => warn.test(w)), JSON.stringify(o.warnings));
+  }
+  const some = buildOverview({ items: [it("F1.1", "todo"), bad, go(["F1"])] });
+  assert.match(headline(some), /^At least 1 roadmap step left before/);
+  assert.equal(buildOverview({ items: [it("F1.1", "done"), bad, go(["F1.2"])] }).warnings.filter((w) => /no item file matches/.test(w)).length, 0, "the file exists");
+});
+
+test("the launch item's own state is always said", () => {
+  const launch = (status, extra) => buildOverview({ items: [it("F1.1", "done"), it("F1.2", status, { launch: true, ...extra })] });
+  assert.equal(selfWords(launch("attended", { handoff: "go" })), "you, can start now");
+  assert.equal(selfWords(launch("blocked", { blocked: "which domain?" })), "blocked on a question for you");
+  assert.equal(selfWords(launch("deferred")), "parked");
+  assert.match(overviewText(launch("blocked", { blocked: "q" })), /The launch item:\n {2}F1\.2 .*blocked on a question/);
+  // once it is done, whatever is still open before it is back in the human's list
+  const after = buildOverview({ items: [it("F1.1", "attended", { handoff: "x" }), it("F1.2", "done", { launch: true, dependsOn: ["F1.1"] })] });
+  assert.deepEqual(after.yours.map((s) => s.id), ["F1.1"]);
+  assert.ok(!after.warnings.some((w) => /before it/.test(w)), "no advice about a launch that happened");
+});
+
+test("two marked items: an open one is counted, and the other is named", () => {
+  const o = buildOverview({ items: [it("F1.1", "done", { launch: true }), it("F2.1", "attended", { launch: true, handoff: "x" }), it("F3.1", "attended", { launch: true, handoff: "y" })] });
+  assert.equal(o.launch.id, "F2.1");
+  assert.ok(o.warnings.some((w) => /Only F2\.1 is counted above, not F3\.1\./.test(w)));
+});
+
+test("the count follows milestone members only, survives a cycle, and lists what can start first", () => {
+  const o = buildOverview({ items: [
+    it("F1.1", "done"), it("FA.1", "todo", { followupOf: "F1" }),
+    it("F2.1", "todo", { dependsOn: ["F2.2"] }), it("F2.2", "todo"), it("F2.3", "deferred"),
+    it("F3.1", "attended", { launch: true, handoff: "go", dependsOn: ["F1", "F2.1", "F2.3"] }),
+  ] });
+  assert.deepEqual(o.launch.before.map((s) => [s.id, s.ready]), [["F2.2", true], ["F2.1", false], ["F2.3", false]]);
+  const loop = buildOverview({ items: [it("F1.1", "todo", { dependsOn: ["F1.2"] }), it("F1.2", "attended", { launch: true, handoff: "go", dependsOn: ["F1.1"] })] });
+  assert.deepEqual(loop.launch.before.map((s) => s.id), ["F1.1"], "never the item itself");
+});
+
+test("a milestone leaves the open list only when everything about it was read", () => {
+  const facts = (done) => ({ sha: null, heads: new Map([["aaaaaaa", { date: "2026-11-23", done }]]) });
+  const settled = (over) => buildOverview({ items: [it("F1.1", "done")], facts: facts(new Set(["F1.1"])), records: REC, audit: clean, ...over }).rows[0];
+  assert.equal(settled({}).settled, true);
+  assert.equal(settled({ facts: facts(null) }).settled, false, "the audited tree could not be read");
+  assert.equal(settled({ records: [{ milestone: "F1", rangeHead: null }] }).settled, false, "a record with no range");
+  assert.equal(settled({ facts: { sha: null, heads: new Map() } }).settled, false, "a range this clone does not have");
+  const broken = settled({ items: [it("F1.1", "done"), it("F1.2", "unknown", { malformed: true })] });
+  assert.deepEqual([broken.settled, mergedWords(broken)], [false, "1 of 2, 1 unreadable"]);
+  assert.equal(settled({ items: [it("F1.1", "done"), it("FA.1", "todo", { followupOf: "F1" })] }).settled, false, "an open follow-up");
+  const parked = settled({ items: [it("F1.1", "done"), it("FA.1", "deferred", { followupOf: "F1" })] });
+  assert.deepEqual([parked.settled, parked.followupsParked, parked.followupsOpen], [true, 1, 0]);
+  const reopened = settled({ items: [it("F1.1", "done"), it("F1.2", "todo")] });
+  assert.equal(auditWords(reopened), "audited, code to 2026-11-23; open again", "the gate does not check an open milestone's record");
+});
+
+test("merged counts exclude hand-offs from the unaudited warning, and unplaced files are named", () => {
+  const o = buildOverview({ items: [it("F1.1", "done"), it("F1.2", "done", { handoff: "x" }), it("F1.3", "todo"), it("FZ.1", "done", { followupOf: "NOPE" }), it("README", "unknown", { malformed: true })] });
+  assert.deepEqual([o.rows[0].done, o.rows[0].total, o.rows[0].unaudited], [2, 3, 1]);
+  assert.ok(o.warnings.some((w) => /^1 item file could not be read or placed: FZ\.1\.$/.test(w)), JSON.stringify(o.warnings));
+});
+
+test("off the default branch the page says merged may not mean merged", () => {
+  const facts = { sha: "abc1234", date: "2026-12-13", branch: "feat/x", base: "origin/main", ahead: 2, behind: 0, dirty: 0, heads: new Map() };
+  const o = buildOverview({ items: [it("F1.1", "done")], facts });
+  assert.match(o.warnings[0], /This checkout \(feat\/x\) has 2 commits that origin\/main does not/);
+  assert.match(asOfWords(o), /on feat\/x/);
+});
+
+test("what waits for the human: ready hand-offs and questions, each once", () => {
+  const o = buildOverview({ items: [
+    it("F1.1", "attended", { handoff: "a" }), it("F1.2", "attended", { handoff: "b", dependsOn: ["F1.4"] }), it("F1.3", "blocked", { blocked: "q" }), it("F1.4", "todo"),
+    it("F1.5", "attended", { handoff: "c" }), it("F1.6", "attended", { launch: true, handoff: "go", dependsOn: ["F1.5"] }) ] });
+  assert.deepEqual(o.yours.map((s) => s.id), ["F1.1", "F1.3"]);
+});
+
+test("the text summary says its records were not checked, and a title cannot drive the terminal", () => {
+  const o = buildOverview({ items: [it("F1.1", "attended", { launch: true, handoff: "x", title: "go \u001b[31mlive" })], audit: null });
+  const text = overviewText(o);
+  assert.match(text, /records are listed but not checked/);
+  assert.ok(!text.includes("\u001b"));
+  for (const [audit, want] of [[auditVerdict({ stdout: "", code: 0 }), /^Audit records checked/], [auditVerdict({ stdout: "", code: 0, stale: true }), /checked again/], [auditVerdict({ killed: true }), /took too long/], [auditVerdict({ pending: true }), /being checked\./], [auditVerdict({ stdout: "", code: 2 }), /could not run/]])
+    assert.match(checkWords(buildOverview({ items: [], audit })), want);
+});
+
+test("auditVerdict: a pending or killed check has no verdict, whatever it printed first", () => {
+  const partial = "FAIL: milestone F1 is complete but has no audit record";
+  assert.deepEqual(auditVerdict({ stdout: partial, code: 1, killed: true }).debt, []);
+  assert.equal(auditVerdict({ stdout: partial, code: 1, killed: true }).killed, true);
+  assert.equal(auditVerdict({ pending: true }).pending, true);
+  assert.deepEqual(auditVerdict({ stdout: partial, code: 1 }).debt, ["F1"]);
+});
+
+test("auditRunner stops a hung gate with everything it started, and says it was killed", async () => {
+  const dir = fixture({ "gate.sh": "echo 'FAIL: milestone F1 is complete'\nsleep 300 &\necho $! > child.pid\nwait\n" });
+  const r = await auditRunner(dir, { timeoutMs: 700, script: join(dir, "gate.sh") })();
+  assert.equal(r.killed, true);
+  const pid = Number(readFileSync(join(dir, "child.pid"), "utf8"));
+  await new Promise((res) => setTimeout(res, 100));
+  assert.throws(() => process.kill(pid, 0), "the gate's own child is gone too");
+  rmSync(dir, { recursive: true });
+});
+
+test("backgroundAudit never makes a poll wait, runs one check at a time, and again only when its key moves", async () => {
+  let key = "a", runs = 0, release;
+  const peek = backgroundAudit(() => { runs++; return new Promise((r) => { release = () => r({ stdout: "", code: 0 }); }); }, async () => key, () => 42);
+  const turn = () => new Promise((r) => setImmediate(r));
+  assert.deepEqual(await peek(), { pending: true });
+  await turn(); await peek(); assert.equal(runs, 1);
+  key = "b"; await peek(); assert.equal(runs, 1, "still one at a time");
+  release(); await turn();
+  assert.deepEqual(await peek(), { stdout: "", code: 0, at: 42, stale: true }, "the last answer is served, marked, while the next runs");
+  await turn(); assert.equal(runs, 2, "the key moved mid-run, so it is asked again");
+  release(); await turn(); assert.equal((await peek()).stale, false); await turn(); assert.equal(runs, 2, "nothing moved: no new run");
+  const broken = backgroundAudit(() => { throw new Error("no bash"); }, async () => "k");
+  await broken(); await turn(); await turn();
+  assert.equal(auditVerdict(await broken()).unknown, true);
+});
+
+test("auditKey moves with the remote's default branch and with an edited record", async () => {
+  const dir = fixture({ "roadmap/F1.1.md": "x", "roadmap/audits/F1.md": "y" });
+  let main = "111";
+  const keyOf = auditKey(dir, async (a) => ({ stdout: a[0] === "rev-parse" ? "head" : main, code: 0 }));
+  const k1 = await keyOf(); assert.equal(await keyOf(), k1);
+  main = "222"; const k2 = await keyOf(); assert.notEqual(k2, k1);
+  writeFileSync(join(dir, "roadmap/audits/F1.md"), "longer"); assert.notEqual(await keyOf(), k2);
+  rmSync(dir, { recursive: true });
+});
+
+const launchFixture = () => fixture({
+  "CLAUDE.md": "backlog.dir: roadmap/\nbacklog.file: ROADMAP.md\n",
+  "ROADMAP.md": "## Milestones\n- F1 — Core <b>app</b> (everything)\n",
+  "roadmap/F1.1.md": "---\nid: F1.1\ntitle: one <img src=x>\nstatus: todo\n---\n",
+  "roadmap/F1.2.md": "---\nid: F1.2\ntitle: open the doors\nstatus: attended\nhandoff: go\nlaunch: true   # the release\ndepends_on: [F1.1]\n---\n",
+});
+
+test("the page draws the Overview, escapes it, keeps the finished list open, and switches tabs", async () => {
+  const dir = launchFixture();
+  const s = await buildState(dir, { ...quiet, now: Date.now() });
+  const srv = createServer({ projectDir: dir, ...quiet, audit: async () => ({ stdout: "", code: 0 }), stranded: async () => ({ stdout: "", code: 0 }) });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const served = await (await fetch(`http://127.0.0.1:${srv.address().port}/state.json`)).json();
+  await new Promise((r) => srv.close(r));
+  const p = bootPage({ ...s, overview: served.overview });
+  await p.settle();
+  const html = p.el("overview").innerHTML;
+  assert.equal(p.errors.length, 0);
+  assert.ok(html.includes("1 roadmap step left before: open the doors."), html);
+  assert.ok(html.includes("one &lt;img src=x&gt;") && !html.includes("<img"), "titles are escaped");
+  assert.ok(html.includes("Core &lt;b&gt;app&lt;/b&gt;"), "index names are escaped");
+  p.el("overview").innerHTML = "untouched"; await p.tick();
+  assert.equal(p.el("overview").innerHTML, "untouched", "an unchanged overview is not redrawn");
+  p.el("ov-shut").open = true; p.feed.state = { ...p.feed.state, overview: { ...served.overview, headline: "changed" } };
+  await p.tick(); assert.equal(p.el("ov-shut").open, true);
+  p.el("tab-run").listeners.click();
+  assert.deepEqual([p.el("view-overview").className, p.el("view-run").className], ["off", ""]);
+  assert.equal(p.el("tab-run").className, "on");
+  assert.ok(html.includes("The launch item") && html.includes("you, waiting on the steps above"), "the launch item's own state is on the page");
+  p.feed.state = { ...p.feed.state, overview: { error: "boom" } }; await p.tick();
+  assert.match(p.el("overview").innerHTML, /could not be built/);
+  assert.match(p.el("updated").textContent, /^updated /, "the Run tab still draws");
+  rmSync(dir, { recursive: true });
+});
+
+test("projectOverview reads `launch: true` from a real item file", async () => {
+  const dir = launchFixture();
+  const o = await projectOverview(dir, { git: quiet.git });
+  assert.equal(o.launch.id, "F1.2");
+  assert.match(overviewText(o, "demo"), /^demo: 1 roadmap step left before: open the doors\.\n/);
+  rmSync(dir, { recursive: true });
+});
+
+test("closing the server stops a running audit check, and the gate used is the vendored one", async () => {
+  const dir = fixture({ "CLAUDE.md": "", ".github/scripts/audit-gate.sh": "echo $$ > gate.pid\nsleep 300\n" });
+  const srv = createServer({ projectDir: dir, ...quiet, stranded: async () => ({ stdout: "", code: 0 }) });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const state = await (await fetch(`http://127.0.0.1:${srv.address().port}/state.json`)).json();
+  assert.equal(state.overview.auditCheck.state, "pending", "the page does not wait for it");
+  assert.ok(!state.notes.some((n) => /audit status unavailable/.test(n)));
+  const pidFile = join(dir, "gate.pid");
+  for (let i = 0; i < 100 && !(existsSync(pidFile) && readFileSync(pidFile, "utf8").trim()); i++) await new Promise((r) => setTimeout(r, 50));
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  process.kill(pid, 0);
+  srv.closeAllConnections?.();
+  await new Promise((r) => srv.close(r));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.throws(() => process.kill(pid, 0), "no check outlives the board");
+  rmSync(dir, { recursive: true });
+});

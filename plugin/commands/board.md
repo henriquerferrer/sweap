@@ -1,6 +1,6 @@
 ---
-description: Launch the read-only sweap-board viewer for this project (live run + backlog + deps).
-argument-hint: "[--port N] [--no-open] — defaults: 7878, opens the browser"
+description: See where this project stands (what is left before launch, what was audited, what waits for you) and the live run, in a read-only viewer.
+argument-hint: "[--summary] [--port N] [--no-open] — defaults: 7878, opens the browser; --summary prints the Overview here instead"
 ---
 
 Start the **read-only** board viewer for the current project:
@@ -9,8 +9,21 @@ Start the **read-only** board viewer for the current project:
 node "${CLAUDE_PLUGIN_ROOT}/tools/sweap-board.mjs" --project "$PWD" $ARGUMENTS
 ```
 
+With `--summary` it prints the Overview as text and exits: show that output to
+the human as it is.
+
 It binds to `127.0.0.1` only, serves a live page and refreshes itself by
-polling. The page leads with the **running-milestone card** — which milestone
+polling. The page has two tabs.
+
+**Overview** answers "where is this project?": how many roadmap steps are left
+before the launch item (the one carrying `launch: true`), whose each step is,
+milestone work no audit has covered (fixes made after an audit are not audited
+again, and it does not count them), what else waits for the human, and one row per
+milestone with its follow-ups folded into it. It counts merged work and says so:
+sweap does not know what is deployed. If no item carries `launch: true`, offer to
+add it to the right one through a PR; never pick it for them.
+
+**Run** leads with the **running-milestone card** — which milestone
 this run is executing, its goal line from the index, progress, what is in flight
 right now, what is ready next, and the hand-offs and blocked questions standing
 between it and done, with the audit's verdict at the foot. Below it: frontier /
