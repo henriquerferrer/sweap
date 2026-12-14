@@ -51,8 +51,11 @@ You will be handed rendered screenshots (and possibly reference images)
 already stripped of identifying labels by whatever dispatched you — you
 should not need to know, and should not try to infer from filenames or
 surrounding text, which image is "ours" vs. a reference beyond what you're
-explicitly told for the comparison being asked. Judge only the pixels and the
-structural brief you're given.
+explicitly told for the comparison being asked. Judge how it looks only from
+the pixels and the structural brief you're given. Focus, keyboard behavior and
+announcements are not in a picture: judge those from the source paths, key-press
+log or accessibility tree you were handed, and say which. With none of them,
+report "not checked": a coverage gap, neither a pass nor a finding.
 
 ## Comparative / pairwise judging
 

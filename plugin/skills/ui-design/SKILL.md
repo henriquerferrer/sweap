@@ -264,7 +264,8 @@ unchanged: a contract label is not a recorded brief for any screen.
    the structural brief.
 2. **Render the real running screen** and screenshot it (claude-in-chrome or the
    Playwright/webapp-testing tools) — visual grounding is mandatory; never
-   self-critique from the code alone.
+   self-critique from the code alone. Render it on worst-case data too (a small
+   fixture: longest believable value, optional fields missing, counts 0 and 1).
 3. Critique the screenshot against the multi-dimensional rubric (§5).
 4. Fix and re-render. Stop after ~2–3 cycles (diminishing returns) or when the
    rubric dimensions are clean.
@@ -294,7 +295,18 @@ scores align poorly with human judgment):
 These are objective and DO block:
 
 - axe accessibility scan clean.
-- Keyboard/focus reachability + required empty/loading/error states present.
+- Keyboard/focus reachability + required empty/loading/error states, **proven,
+  not just present**: for each state the diff adds or changes, a test that fails
+  when it breaks. Where no test layer can observe one, record the manual check in
+  the PR; on native, use the platform's own focus and announcement equivalents.
+  - **Failed read** (a picker's options included): its region says so in product
+    words, never as empty; any Retry it offers works.
+  - **Refused write:** the form and its input stay, with the reason beside the
+    control, or at form level when no one control caused it.
+  - **Focus:** after a close, delete, save or refusal by keyboard, it is on a
+    visible element, never `<body>` (route changes aside).
+  - **Announcements:** loading and failure speak from a live region outside the
+    part that gets replaced (a toast library's own region is fine).
 - The "no arbitrary values" lint (no raw hex / arbitrary utility values in
   components) — **this check activates once the project's design system has
   shipped** (it lints against the declared tokens/primitives). Before the design
@@ -303,8 +315,8 @@ These are objective and DO block:
   blocked; the a11y and interaction checks above still apply.
 - **The structural contract checks (§2)** — the inventory-enumerating assertions
   for the contract's deterministic clauses, plus the per-route viewport pass
-  (no horizontal scroll and a clean axe run at the project's smallest declared
-  breakpoint). These activate once the surface contract has shipped, on the same
+  (no horizontal scroll, no control cut off at the sides by an ancestor that does
+  not scroll to it, and a clean axe run at the project's smallest declared breakpoint). These activate once the surface contract has shipped, on the same
   terms as the token lint. A UI-heavy milestone that ships screens without
   installing the contract's checks is a **gate failure**, not a style note: the
   plugin cannot hold cross-screen conventions on the consuming project's behalf,
@@ -335,7 +347,9 @@ Runs once at a UI-heavy milestone boundary, alongside the code `milestone-audit`
   indefinitely.
 - **Independent, anonymized critics** — one per rubric lens — run independently
   with no cross-talk. This is an ensemble, NOT a debate: do not have critics try
-  to persuade each other (consensus-seeking debate degrades accuracy).
+  to persuade each other (consensus-seeking debate degrades accuracy). Hand the
+  accessibility and interaction lenses each screen's source paths and, where a
+  browser is available, a key-press log: a picture cannot show focus.
 - **Comparative/pairwise judging** (ties allowed): structural lenses judge the
   built screen *against* references — the project's committed **internal exemplar
   first**, Mobbin references second when available. The distinctiveness lens
