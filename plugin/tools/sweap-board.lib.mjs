@@ -431,6 +431,8 @@ export function loadItems(projectDir, backlogDir) {
       // on every question that has never crossed a boundary — both read as 0.
       carried: Number.isFinite(Number(fm.carried)) && Number(fm.carried) >= 0 ? Number(fm.carried) : 0,
       handoff: fm.handoff || null,
+      // the one item whose completion puts the project in front of its users
+      launch: /^true(\s*#.*)?$/i.test(fm.launch || ""),
       malformed: Boolean(fm.id && fm.id !== id),
       file: f,
     };
@@ -771,7 +773,7 @@ export function buildMilestoneCard({ items, index = [], runFile = null, inFlight
     // hand-offs, and says nothing about whether an older milestone's missing
     // record is about to deny every merge. Claiming the smaller answer here
     // would read as the whole one.
-    detail = "audit-gate --check did not run here" + (notDue ? ` · ${notDue}` : "");
+    detail = auditGap(audit) + (notDue ? ` · ${notDue}` : "");
   } else if (audit) {
     if (audit.debt.includes(id)) { state = "debt"; detail = `${id} is complete but has no valid audit record — run /sweap:milestone-audit ${id}`; }
     else if (audit.deferred.includes(id)) { state = "deferred"; detail = `${id} completes in the state under review, so its audit cannot have run yet — land it, then run /sweap:milestone-audit ${id}`; }
@@ -861,6 +863,24 @@ export function classifyAudit(stdout, code) {
   res.debt = [...new Set(res.debt)];
   res.deferred = [...new Set(res.deferred)];
   return res;
+}
+
+// Why there is no verdict, in the words the page shows. Three different facts:
+// the check is still going, it was stopped, or it could not run at all.
+export function auditGap(audit) {
+  if (audit && audit.pending) return "checking the audit records (audit-gate --check)";
+  if (audit && audit.killed) return "audit-gate --check took too long and was stopped";
+  return "audit-gate --check did not run here";
+}
+
+// One runner result -> one verdict. A check that is pending or was stopped has
+// no verdict, whatever it printed first: a killed gate's partial output used to
+// be read as the whole answer.
+export function auditVerdict(result) {
+  const none = { debt: [], deferred: [], integrity: [], unknown: true };
+  if (!result || result.pending) return { ...none, pending: Boolean(result) };
+  if (result.killed) return { ...none, killed: true, at: result.at || null };
+  return { ...classifyAudit(result.stdout, result.code), at: result.at || null, stale: Boolean(result.stale) };
 }
 
 export function parseWorktrees(stdout) {
@@ -1023,9 +1043,9 @@ export async function buildState(projectDir, { git, gh, audit = null, stranded: 
   // removes — so shelling out keeps the board's read-only mandate intact.
   let auditRes = null;
   if (audit) {
-    try { const a = await audit(); auditRes = classifyAudit(a.stdout, a.code); }
+    try { auditRes = auditVerdict(await audit()); }
     catch { auditRes = { debt: [], deferred: [], integrity: [], unknown: true }; }
-    if (auditRes.unknown) notes.push("audit status unavailable (audit-gate --check did not run here)");
+    if (auditRes.unknown && !auditRes.pending) notes.push(`audit status unavailable (${auditGap(auditRes)})`);
     for (const bad of auditRes.integrity) notes.push(`backlog integrity: hand-off ${bad} was transitioned into, not authored — no audit discharges this`);
   }
   const milestone = buildMilestoneCard({ items, index, runFile, inFlight, frontier, attended, blocked, audit: auditRes });

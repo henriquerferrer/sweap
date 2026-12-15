@@ -79,10 +79,26 @@ export function renderPage() {
   .copy { font:inherit; font-size:11px; border:1px solid var(--line); background:var(--bg); color:var(--fg); border-radius:4px; padding:0 6px; cursor:pointer; }
   .suspect { color:var(--warn); } details.dropped { color:var(--muted); margin-top:4px; }
   #updated.err { color:var(--bad); }
+  nav { display:flex; gap:4px; }
+  nav button { font:inherit; font-size:13px; color:var(--muted); background:none; border:0; border-bottom:2px solid transparent; padding:4px 8px; cursor:pointer; }
+  nav button.on { color:var(--fg); border-bottom-color:var(--accent); }
+  .off { display:none; }
+  .ov { max-width:860px; margin:0 auto; } .ov h2 { margin-top:26px; }
+  .ov .big { font-size:22px; line-height:1.3; font-weight:600; letter-spacing:-.01em; margin:10px 0 4px; }
+  .ov .step { padding:8px 0; border-bottom:1px solid var(--line); } .ov .step:last-child { border-bottom:0; }
+  .ov .you { color:var(--warn); }
+  .ov ul { margin:0; padding-left:18px; } .ov li { padding:2px 0; }
+  .ov .wide { overflow-x:auto; }
+  .ov table { border-collapse:collapse; width:100%; } .ov th { text-align:left; font-weight:500; font-size:12px; color:var(--muted); }
+  .ov th, .ov td { padding:6px 12px 6px 0; border-bottom:1px solid var(--line); vertical-align:top; }
+  .ov .num { font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .ov .never, .ov .invalid { color:var(--bad); } .ov .not-yet, .ov .before-records { color:var(--muted); }
+  .ov summary { cursor:pointer; color:var(--muted); padding:8px 0; }
 </style></head>
 <body>
-<header><h1>sweap <span id="project">…</span></h1><span id="notes"></span><span id="updated"></span></header>
-<main>
+<header><h1>sweap <span id="project">…</span></h1><nav aria-label="Views"><button type="button" id="tab-overview" class="on" aria-pressed="true">Overview</button><button type="button" id="tab-run" aria-pressed="false">Run</button></nav><span id="notes"></span><span id="updated"></span></header>
+<main id="view-overview"><div class="ov" id="overview"><p class="empty">Reading the roadmap…</p></div></main>
+<main id="view-run" class="off">
   <section><h2>Running milestone</h2><div class="card" id="milestone"></div></section>
   <section><h2>Live run</h2>
     <div class="cols">
@@ -214,7 +230,52 @@ function milestoneCard(m) {
     +   (m.audit.detail ? ' — '+esc(m.audit.detail) : '')
     + '</div>';
 }
+// Overview: every sentence comes from the server (sweap-board.overview.mjs), so
+// the page and the terminal cannot say different things. Redrawn only when it
+// changed: a redraw every tick would close the finished list under the reader.
+let ovDrawn = null;
+function overviewHtml(o) {
+  if (o.error) return '<p class="big">The overview could not be built.</p><p class="meta">' + esc(o.error) + ' The Run tab is not affected.</p>';
+  const stepRow = (s) => '<div class="step"><b>' + esc(s.id) + '</b> ' + esc(s.title) + '<div class="meta"><span class="' + (/^you/.test(s.owner) ? "you" : "") + '">' + esc(s.owner) + '</span>'
+    + (s.ready ? (s.status === "attended" ? ' · /sweap:handoff ' + esc(s.id) : s.status === "blocked" ? ' · /sweap:unblock ' + esc(s.id) : "") : s.status === "deferred" || s.quiet ? "" : " · waiting on another step") + '</div></div>';
+  const row = (r) => '<tr><td>' + esc(r.name) + ' <span class="meta">' + esc(r.id) + '</span></td><td class="num">' + esc(r.mergedWords) + '</td><td>' + esc(r.followupWords) + '</td><td class="' + esc(r.audit.state) + '">' + esc(r.auditWords) + '</td></tr>';
+  const table = (rows) => '<div class="wide"><table><thead><tr><th>Milestone</th><th>Merged</th><th>Follow-ups</th><th>Audit</th></tr></thead><tbody>' + rows.map(row).join("") + '</tbody></table></div>';
+  const open = o.rows.filter(r => !r.settled), shut = o.rows.filter(r => r.settled);
+  return '<p class="big">' + esc(o.headline) + '</p><p class="meta">' + esc(o.subline) + '</p>'
+    + (o.launch && !o.launch.done && o.launch.before.length ? '<h2>Left before it</h2>' + o.launch.before.map(stepRow).join("") : "")
+    + (o.selfWords ? '<h2>The launch item</h2>' + stepRow({ ...o.launch.self, owner: o.selfWords, ready: o.launch.self.ready && !o.launch.before.length, quiet: true }) : "")
+    + (o.warnings.length ? '<h2>Look at</h2><ul>' + o.warnings.map(w => '<li>' + esc(w) + '</li>').join("") + '</ul>' : "")
+    + (o.yours.length ? '<h2>Also waiting for you</h2>' + o.yours.map(stepRow).join("") : "")
+    + (open.length ? '<h2>Milestones</h2>' + table(open) : "")
+    + (shut.length ? '<details id="ov-shut"><summary>' + plural(shut.length, "milestone") + ' with nothing open' + '</summary>' + table(shut) + '</details>' : "")
+    + (o.rows.length ? "" : '<p class="empty">No backlog items found. /sweap:roadmap writes the first ones.</p>')
+    + '<p class="meta">' + esc(o.asOfWords) + ' ' + esc(o.checkWords) + '</p>';
+}
+function drawOverview(o) {
+  if (!o) return;
+  const key = JSON.stringify({ ...o, auditCheck: { state: o.auditCheck && o.auditCheck.state } });
+  if (key === ovDrawn) return;
+  const old = document.getElementById("ov-shut"), wasOpen = Boolean(old && old.open);
+  document.getElementById("overview").innerHTML = overviewHtml(o);
+  const now = document.getElementById("ov-shut");
+  if (now && wasOpen) now.open = true;
+  ovDrawn = key;
+}
+function showTab(name) {
+  for (const t of ["overview", "run"]) {
+    document.getElementById("view-" + t).className = t === name ? "" : "off";
+    const b = document.getElementById("tab-" + t);
+    b.className = t === name ? "on" : "";
+    if (b.setAttribute) b.setAttribute("aria-pressed", String(t === name));
+  }
+}
+for (const t of ["overview", "run"]) document.getElementById("tab-" + t).addEventListener("click", () => {
+  showTab(t);
+  if (typeof history !== "undefined") history.replaceState(null, "", "#" + t);
+});
+if (typeof location !== "undefined" && location.hash === "#run") showTab("run");
 function draw(s) {
+  drawOverview(s.overview);
   document.getElementById("project").textContent = s.project || "";
   const ago = Math.max(0, Math.round((Date.now() - s.generatedAt)/1000));
   document.getElementById("updated").textContent = "updated " + ago + "s ago" + (s.run.active ? "" : " · no run in flight");
