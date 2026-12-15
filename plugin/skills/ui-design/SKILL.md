@@ -90,7 +90,15 @@ that hold across *all* product-visible screens. Typical clauses:
   is not a button);
 - sticky regions — app frame, sidenav, toolbars;
 - the **navigation model**: which interactions open an overlay/sheet and which
-  navigate to a route;
+  navigate to a route; and, for every overlay and every create or edit flow,
+  its openers, the screen behind it while an overlay is open, and where the user
+  lands after save and after close. The default is that an overlay opens over
+  the screen it was opened from and the user lands back there; any other landing
+  is a named exception with its reason. The project's check scans the code for
+  the openers (every link and navigate call to the flow) and asserts each one's
+  landing, so a new opener cannot silently move the user to another screen. A
+  flow the contract does not list yet is a contract change, made the way this
+  section says, not by the item that needs it;
 - responsive breakpoints and the expected behaviour at each;
 - required state coverage across screens (empty / loading / error);
 - the **UI archetype label** for each feature area the milestone touches, taken
@@ -198,10 +206,10 @@ redesign/composition pass, you MUST query Mobbin for the screen's archetype and
 extract a structural brief (information architecture, layout, what-appears-where,
 controls, state coverage) BEFORE building. The ONLY permitted skip is when Mobbin
 is genuinely unavailable/unauthed (e.g. a fresh cloud/headless run) — and then you
-MUST record `Mobbin unavailable: <reason>` in the UI report/PR. Silence is not
-acceptable. Every UI PR for net-new/redesign work states either the Mobbin
-archetype(s) + reference apps consulted (with mobbin.com links), or the
-unavailable-note.
+MUST record `Mobbin unavailable: <reason>` in the item's spec or PR. Silence is not
+acceptable. Every net-new/redesign UI item records, in its spec or its PR, either
+the Mobbin archetype(s) + reference apps consulted (with mobbin.com links), or
+the unavailable-note.
 
 **The retrofit exemption is evidence-gated.** A purely behavior-preserving
 retrofit (re-skinning existing markup onto tokens/primitives without changing
@@ -331,9 +339,10 @@ deterministic Playwright/axe test.
 - **Ratchet (advisory, mandatory to RUN):** the §5 aesthetic/rubric verdict.
   Findings are address-or-justify → roadmap follow-up, never an auto-block (the
   VLM judge is only ~69.5% human-aligned and can mode-collapse).
-- **Mobbin brief presence (mandatory):** the Mobbin brief, the recorded
-  exemption evidence, or the `Mobbin unavailable:` note per §3 must appear in
-  every net-new/redesign UI PR; the reviewer checks for its presence.
+- **Mobbin brief presence (mandatory, unchecked):** the Mobbin brief, the
+  recorded exemption evidence, or the `Mobbin unavailable:` note per §3 belongs
+  in every net-new/redesign UI item's spec or PR. No gate or reviewer checks for
+  it.
 
 ## 8. Tier-2 UI audit (per UI-heavy milestone boundary)
 

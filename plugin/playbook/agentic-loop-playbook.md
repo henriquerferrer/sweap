@@ -59,8 +59,13 @@ this section. Commands (`/sweap:milestone-audit`, `/sweap:unblock`, `/sweap:hand
 
 **What to pick.** Only `status: todo` items whose every `depends_on` entry is
 satisfied (a named item is `done`; a named milestone has every non-follow-up
-item `done`). Order: follow-ups first (`followup_of:` set), then milestone order
-as the index lists it, then numeric item order (F1.9 before F1.10). `attended`
+item `done`). Order: follow-ups first (`followup_of:` set), then item id order,
+segment by segment by number (F1.9 before F1.10; a letter-only segment such as
+DS counts as 0, so DS.6 comes before F1.1). The index's milestone order is not
+the frontier's: it applies at kickoff, where `/sweap:milestone` picks the
+milestone and its drain order, and a run started with a milestone keeps to that
+milestone's items and other milestones' follow-ups.
+`attended`
 is the human's, `blocked` waits on an answer, `deferred` is parked — an agent
 never picks, promotes or drops any of the three. Run `sweap-roadmap-lint <file>`
 on an item before dispatching it; a failing item is not runnable.
@@ -486,9 +491,10 @@ concurrent items share a contract, the **Interfaces** bullet is where it gets
 pre-declared.
 
 **Frontier order** (replaces the old "top-of-file order"): debt first (items
-with `followup_of:` set), then milestone order as listed in the index, then
-numeric item order within a milestone (numeric segment compare: F1.9 before
-F1.10). An item is *unblocked* when every `depends_on` entry is satisfied — an
+with `followup_of:` set), then item id order (numeric segment compare: F1.9
+before F1.10; a letter-only segment counts as 0, so DS.6 sorts before F1.1).
+`sweap-frontier` does not read the index; the index's milestone order applies at
+kickoff, where `/sweap:milestone` sets the run's milestone and drain order. An item is *unblocked* when every `depends_on` entry is satisfied — an
 entry that names an **item** (an item file exists for it) is satisfied when
 that item is `status: done`; an entry that names a **milestone** (no item file
 of its own, but it has item files under it) is satisfied when every item in it
@@ -690,7 +696,7 @@ Each item file carries `review-dimensions: [...]` frontmatter, drawn from the pr
     fixed becomes a deterministic Playwright/axe test.
   For net-new or redesign/composition UI work the implementer MUST consult Mobbin
   when available and record the archetype + reference app(s) (or a `Mobbin
-  unavailable: <reason>` note) in the PR. A behavior-preserving retrofit is
+  unavailable: <reason>` note) in the item's spec or the PR. A behavior-preserving retrofit is
   exempt **only when the composition it inherits was itself ever approved** — a
   recorded brief or the designated exemplar, pointed at in the PR. Retrofitting
   onto scaffolded composition inherits nothing; the exemption is evidence-gated
@@ -1703,7 +1709,7 @@ in-flight branch at width 1 too, and a Free-plan repo never reports BEHIND.
 | Cron jobs / scheduled cloud agents (`/schedule`) | Sessions that start on a schedule (nightly deps bump, backlog grooming, post-merge audit) — a scheduled kickoff runs `/sweap:milestone` non-interactively; a cloud routine cannot merge while CI runs on self-hosted runners that are off | Claude can create; runs unattended |
 | Headless `claude -p` + auto permission mode | Scripted/CI-triggered sessions; classifier gates commands | Scripts/CI/events |
 | Agentic CI (GitHub Actions) | Claude reviews every PR; merge gated on green e2e + clean review | Git events |
-| `claude --continue` / `--resume` | Reopen a session after a crash/reboot from its on-disk transcript. Not run protection: default auto-compact on 1M models fires near the limit, after quality has degraded — end runs via `turns`/frontier | User |
+| `claude --continue` / `--resume` | Reopen a session after a crash/reboot from its on-disk transcript. Not run protection: end runs via `turns`/frontier | User |
 | `/sweap:board` (read-only viewer) | Local loopback page showing the live run (frontier/in-flight/open-PRs/hand-offs/blocked) + backlog + dep graph; derives state from item files + git + PRs, never writes | User runs; safe during autonomous runs |
 | `/sweap:handoff <id>` | Walks one `[attended]` hand-off with the human, then flips it to done through a gated PR on their explicit confirmation | User runs; interactive only |
 | `sweap-merge watch <n>` (`sweap-merge status`) | Background merge driver for one PR: waits on the base branch's expected checks pinned to the head, runs the merge gate, merges, runs the post-merge hooks; exits with one terminal word. Run via Bash `run_in_background: true`; Monitor optional. A bare command because the plugin's `bin/` is on the Bash tool's PATH — `$CLAUDE_PLUGIN_ROOT` is unset in a model-issued Bash call. Allowlist `Bash(sweap-merge:*)` | Claude (the session that owns the PR) |

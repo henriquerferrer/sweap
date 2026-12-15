@@ -533,3 +533,67 @@ test("a fixer that changed nothing is reported as that, and every earlier round 
   const third = prompt(long, "review-fix F1.1 #3");
   assert.match(third, /Round 1:\n- \(unconfirmed\) b\.ts:9: maybe a race\nIts fixer: FIX1\nRound 2:\n- a\.ts:2: bug 2\nIts fixer: FIX2\n/);
 });
+
+// ---------------------------------------------------------------------------
+// 0.51: the command-only stages are small plugin agents, and the fields the
+// script decides on are required.
+const READER = readFileSync(join(HERE, "..", "agents", "frontier-reader.md"), "utf8");
+const STAGE = readFileSync(join(HERE, "..", "agents", "run-stage.md"), "utf8");
+const toolsOf = (md) => md.split("---")[1].match(/^tools:\s*(.*)$/m)[1].split(/[,\s]+/).filter(Boolean);
+
+test("Scope, Resume, Publish and Flip run as plugin agents without skills or MCP, at a named model and effort", () => {
+  assert.deepEqual(toolsOf(READER), ["Bash", "Read"], "the frontier reader runs one command, and reads only the file a long output was saved to");
+  assert.match(SRC, /const scopePrompt = [^\n]*saved to a file, Read that file/, "a frontier cut short reads as drained");
+  for (const [md, name] of [[READER, "frontier-reader"], [STAGE, "run-stage"]]) assert.match(md.split("---")[1], new RegExp(`^name: ${name}$`, "m"), `${name}.md must carry the name callPlugin asks for`);
+  for (const label of ["publish", "flip"]) assert.match(SRC.match(new RegExp(`label: \`${label} [^\n]*`))[0], /schema: PUBLISH/);
+  const stage = toolsOf(STAGE);
+  for (const t of ["Bash", "Read", "Edit", "Write"]) assert.ok(stage.includes(t), `run-stage keeps ${t}: Publish and Flip used it`);
+  for (const t of ["Skill", "Agent", "Task", "WebFetch", "WebSearch", "ToolSearch"]) assert.ok(!stage.includes(t) && !toolsOf(READER).includes(t), `no ${t}`);
+  for (const md of [READER, STAGE]) assert.match(md.split("---")[1], /^model: sonnet$/m);
+  assert.match(SRC, /await callPlugin\('frontier-reader', scopePrompt\(\), \{ label: `scope #\$\{count \+ 1\}`, phase: 'Scope', schema: SCOPE, model: SMALL_MODEL, effort: EFFORT \}\)/);
+  for (const [label, prompt] of [["'resume'", "resumePrompt\\(\\)"], ["`publish \\$\\{item\\.id\\}`", "publishPrompt\\("], ["`flip \\$\\{item\\.id\\}`", "flipPrompt\\("]]) {
+    const line = SRC.match(new RegExp(`await callPlugin\\('run-stage', ${prompt}[^\\n]*`));
+    assert.ok(line, `${label} goes through callPlugin('run-stage')`);
+    assert.match(line[0], new RegExp(`label: ${label}`));
+    assert.match(line[0], /model: SMALL_MODEL, effort: EFFORT \}/);
+  }
+  assert.ok(!/const scopePrompt = \(\) => `[^`]*\$\{/.test(SRC), "the scope prompt is constant: nothing per item or per run in it");
+});
+
+test("the frontier copy must carry every field the script decides on; the implementer reports the item's review dimensions too", () => {
+  const scopeSchema = SRC.match(/const SCOPE = \{[\s\S]*?\n\}\n/)[0];
+  assert.match(scopeSchema, /required: \['id', 'followupOf', 'reviewDimensions', 'answeredQuestion'\]/);
+  const implSchema = SRC.match(/const IMPLEMENT = \{[\s\S]*?\n\}\n/)[0];
+  assert.match(implSchema, /required: \[[^\]]*'review_dimensions'[^\]]*\]/);
+});
+
+test("security: a scope copy that lost the tag still gets the security review when the implementer reports it", async () => {
+  const lost = { id: "F1.1", followupOf: null, reviewDimensions: [], answeredQuestion: null };
+  const implemented = () => ({ outcome: "committed", pr: null, branch: "feat/f1-1-x", worktree: "/wt/f1-1", red_green: "r/g", review_dimensions: ["security"], report: "done" });
+  const clear = () => ({ verdict: "clear", findings: [], files_reviewed: ["api.ts"], verdict_line: "Security verdict: clear" });
+  const run = await simulate({ implement: implemented, security: clear }, lost);
+  assert.deepEqual(run.labels.slice(3, 6), ["review F1.1 #1", "security F1.1 #1", "publish F1.1"]);
+  const untagged = await simulate({ implement: () => ({ ...implemented(), review_dimensions: [] }) }, lost);
+  assert.ok(!untagged.labels.some((l) => l.startsWith("security")), "no tag on either copy: no security review");
+  assert.equal(untagged.calls.find((c) => c.label === "scope #1").agentType, "sweap:frontier-reader");
+  assert.equal(untagged.calls.find((c) => c.label === "resume").agentType, "sweap:run-stage");
+});
+
+test("every schema's required fields are among its properties (a stray name fails every agent() call)", () => {
+  const blocks = [...SRC.matchAll(/^const ([A-Z_]+) = \{(?:\n  type: '[\s\S]*?\n\}| type: '[^\n]*\n(?: [^\n]*\n)*?[^\n]*\} \} \} \})\n/gm)];
+  assert.ok(blocks.length >= 8, `found ${blocks.length} schemas`);
+  const schemas = new Function(`${blocks.map((b) => b[0]).join("")}return { ${blocks.map((b) => b[1]).join(", ")} }`)();
+  const walk = (s, where) => {
+    if (!s || typeof s !== "object") return;
+    if (s.required) for (const r of s.required) assert.ok(s.properties && r in s.properties, `${where}: required ${r} has no property`);
+    for (const [k, v] of Object.entries(s.properties || {})) walk(v, `${where}.${k}`);
+    if (s.items) walk(s.items, `${where}[]`);
+  };
+  for (const [name, schema] of Object.entries(schemas)) walk(schema, name);
+});
+
+test("an install without the new agents stops at Resume with the fix in the reason, before anything is implemented", async () => {
+  const missing = await simulate({ resume: (n, opts) => new Error(`Agent type '${opts.agentType}' not found. Available agents: general-purpose, Explore`) });
+  assert.deepEqual(missing.labels, ["resume", "resume"], "both names are tried, then the run stops");
+  assert.match(missing.out.stopped, /run-stage agent is not installed[\s\S]*\/reload-plugins or restart Claude Code/);
+});

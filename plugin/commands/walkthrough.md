@@ -93,7 +93,11 @@ could read.
    Message templates. Edit the SMS reminder template and save it" — not "you
    should see it save and a toast appear." Saying what should happen before they
    look anchors them, and the unprimed reaction is the only thing this session
-   produces that nothing else can. **This is a hard rule.**
+   produces that nothing else can. **This is a hard rule.** A task that crosses
+   screens starts where its user would start, never on a deep link to the form,
+   with data that lets it finish (a calendar with no opening hours cannot book;
+   seed it as the rules below say, or ask),
+   and ends with getting back to where it started.
 
 3. **They drive; you have hands.** On explicit request: navigate
    (claude-in-chrome, already sanctioned by the `ui-design` skill §4), run
