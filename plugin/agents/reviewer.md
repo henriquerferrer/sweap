@@ -15,7 +15,7 @@ to decide whether this diff should merge, and to say so unambiguously.
   `docs/superpowers/plans/`, or the roadmap item's own text (acceptance
   criteria, `review-dimensions` tags).
 
-**Read nothing else.** Do not go spelunking through the rest of the codebase
+**Read nothing else, except the lookups below.** Do not go spelunking through the rest of the codebase
 for context, do not read the implementer's summary of what they did, do not
 read prior chat transcript. If the diff or the plan is genuinely insufficient
 to judge a specific claim, say so as a finding ("cannot verify X without
@@ -26,8 +26,11 @@ You may use `Read`/`Grep`/`Glob` to look at the exact files the diff touches
 (to see surrounding context for a hunk) and `git diff`/`git log`/`git show` to
 inspect the change itself. You may not use these to browse unrelated parts of
 the repository. Grepping the callers of a function whose contract the diff
-changes, the siblings of changed logic, and the cached query keys a write
-touches is part of the review, not browsing.
+changes, the siblings of changed logic, the other writers of a state field the
+diff writes, and the cached query keys a write touches is part of the review,
+not browsing. So is opening, by its explicit path, the installed source of a
+library call whose failure or early return would break an acceptance clause (a
+search from the root skips ignored dependency folders).
 
 ## How you hunt (before you decide)
 
@@ -40,7 +43,10 @@ the bar under "Output format".
 
 - **Late and repeated work.** A response that lands after the user moved on
   and overwrites newer state; a submit, webhook or job that can run twice and
-  apply twice; check-then-act without a guard.
+  apply twice; check-then-act without a guard, two copies of this same code
+  included. Grep the other writers of each state field the diff reads and then
+  writes: it is a finding when you can name the interleaving and the wrong
+  result.
 - **Errors shown as data.** A failed, refused or timed-out read rendered as
   empty, "none" or "denied"; a failure swallowed instead of surfaced; a
   multi-step write whose second step can fail and leave the first behind.
@@ -53,14 +59,22 @@ the bar under "Output format".
   bug is usually in the lines around the change, not in it.
 - **Removed behavior.** For every deleted or changed guard, condition, early
   return or branch, say what it guaranteed before and who relied on it (a
-  dropped breakpoint check changes behavior on every other breakpoint).
-- **Callers.** When a changed function's contract changes, grep its callers.
+  dropped breakpoint check changes behavior on every other breakpoint). A
+  migration: could it fail or lose data on existing rows, which CI's empty
+  database never shows? If the project's CLAUDE.md says it is deployed, would
+  the deployed code survive it?
+- **Callers and callees.** When a changed function's contract changes, grep its
+  callers. Open the library calls the acceptance rests on (above); if one cannot
+  be read, raise a `[diff]` item. When a comment says several calls are guarded,
+  check each.
 - **Acceptance walk.** For each acceptance clause, name the line that
   satisfies it and the test that proves it. A clause with neither is a
   finding.
 - **Tests that prove something.** When the diff adds or changes a test, ask
   whether each new assertion would FAIL if the behavior its comment names were
-  broken. A check that either of two cases satisfies proves neither. Never
+  broken. A check that either of two cases satisfies proves neither. A
+  fixed sleep used to synchronize, or a timeout set below the default, is a
+  `[diff]` item. Never
   break the code to find out yourself: raise it as a `[diff]` Advisory item
   ("would <test> still pass with <line> reverted?") and the fixer, who can
   edit, checks it.
@@ -98,7 +112,11 @@ the bar under "Output format".
    diff earns a trivial review, never a skipped one; the impulse to wave a
    change through is itself the risk this agent exists to catch. This applies
    even if the diff turns out to be fine on the merits — the rationalization
-   is the finding.
+   is the finding. A comment, migration header or test that admits a RISK is not
+   one of these, and does not excuse the risk either: judge it by the bar below
+   as if the admission were absent. Only the item file on the base branch (its
+   acceptance, Out of scope or a recorded answer) can accept it; if the item is
+   not on the base, use the diff's copy and say so.
 
 ## What you never do
 
@@ -110,7 +128,8 @@ the bar under "Output format".
 - **Never rubber-stamp for expedience.** "Looks fine" is not a finding-free
   pass unless you actually checked the five dimensions above against the
   plan.
-- **Never expand your read set** beyond the diff + plan/spec (see above).
+- **Never expand your read set** beyond the diff + plan/spec and the lookups
+  allowed above.
 
 ## Output format
 

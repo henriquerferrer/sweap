@@ -291,6 +291,18 @@ test("review stage: needs-work → fresh fixer → re-review with the earlier fi
   assert.deepEqual(labels.slice(2, 8), ["implement F1.1", "review F1.1 #1", "review-fix F1.1 #1", "review F1.1 #2", "review-fix F1.1 #2", "publish F1.1"]);
   assert.match(calls.find((c) => c.label === "review F1.1 #2").prompt, /a\.ts:1: off by one/);
   assert.match(calls.find((c) => c.label === "review-fix F1.1 #2").prompt, /This is the LAST round/);
+  // the second fixer is told what the first one was asked and answered
+  const fix1 = calls.find((c) => c.label === "review-fix F1.1 #1").prompt, fix2 = calls.find((c) => c.label === "review-fix F1.1 #2").prompt;
+  assert.doesNotMatch(fix1, /Earlier rounds on this branch|No further round of this review follows/);
+  assert.match(fix1, /\(the next reviewer judges that\)/);
+  assert.match(fix2, /Earlier rounds on this branch:\nRound 1:\n- [^\n]+\nIts fixer: cut the claim\n/);
+  assert.match(fix2, /No further round of this review follows/);
+  assert.doesNotMatch(fix2, /the next reviewer judges that/, "the last fixer is not promised a reviewer");
+  assert.match(fix2, /Never delete a comment or note that admits a risk/);
+  // ...and the re-review checks what the fixer wrote, not only what it changed
+  const rev1 = calls.find((c) => c.label === "review F1.1 #1").prompt, rev2 = calls.find((c) => c.label === "review F1.1 #2").prompt;
+  assert.doesNotMatch(rev1, /is a claim: check each/);
+  assert.match(rev2, /Every comment, doc line and item Note its newest commits/);
   assert.match(calls.find((c) => c.label === "publish F1.1").prompt, /cut the claim/, "what the last round left is stated in the PR");
   assert.equal(out.merged[0].review_rounds, 2);
 });
@@ -366,6 +378,9 @@ test("an approve's [diff] candidates get one fixer round to reproduce or dismiss
   const changed = await simulate({ review: (n) => (n === 1 ? { verdict: "approve", findings: [], files_reviewed: ["a.ts"], candidates: [cand("diff")], verdict_line: "Verdict: approve" } : undefined), "review-fix": () => ({ outcome: "committed", changed: true, summary: "reproduced with a test, fixed" }) });
   assert.deepEqual(changed.labels.slice(3, 7), ["review F1.1 #1", "review-fix F1.1 #1", "review F1.1 #2", "publish F1.1"]);
   const fp = changed.calls.find((c) => c.label === "review-fix F1.1 #1").prompt;
+  assert.ok(fp.indexOf("commit your own finished work first") < fp.indexOf("git restore --staged --worktree --source=HEAD -- <file>"), "the restore wipes an uncommitted fix, so the commit comes first");
+  assert.match(fp, /must print nothing before you go on/);
+  assert.match(changed.calls.find((c) => c.label === "review F1.1 #2").prompt, /its newest commits/, "the review after an approve checks the fixer's words too");
   assert.match(fp, /returned no confirmed finding/);
   assert.match(fp, /UNCONFIRMED candidates[\s\S]*patients\.tsx:963/);
   assert.match(fp, /Never cut a claim, edit the item's acceptance or weaken a test for a candidate/);
@@ -501,4 +516,20 @@ test("every agent call names its effort: the hunters at xhigh, everything else a
   const AUDIT = readFileSync(join(HERE, "milestone-audit.js"), "utf8");
   assert.match(AUDIT, /effort: \{ find: 'xhigh', refute: 'high', prove: 'xhigh' \}/);
   for (const m of AUDIT.matchAll(/\{ label: [^\n]*/g)) assert.match(m[0], /effort/, `audit agent without effort: ${m[0].slice(0, 60)}`);
+});
+
+test("a fixer that changed nothing is reported as that, and every earlier round reaches the later fixers", async () => {
+  const cand = { file: "b.ts:9", what: "maybe a race", scope: "diff" };
+  const nw = (n) => ({ verdict: "needs-work", findings: [{ file: `a.ts:${n}`, what: `bug ${n}`, kind: "other" }], files_reviewed: ["a.ts"], candidates: [], verdict_line: "Verdict: needs-work" });
+  const prompt = (r, label) => r.calls.find((c) => c.label === label).prompt;
+  const idle = await simulate({ review: (n) => (n === 1 ? nw(1) : { verdict: "approve", findings: [], files_reviewed: ["a.ts"], candidates: [], verdict_line: "Verdict: approve" }), "review-fix": () => ({ outcome: "committed", changed: false, summary: "not real: see test X" }) });
+  const again = prompt(idle, "review F1.1 #2");
+  assert.match(again, /the fixer changed nothing and answered: not real: see test X/);
+  assert.doesNotMatch(again, /the branch changed since round|its newest commits/);
+  const long = await simulate({
+    review: (n) => (n === 1 ? { verdict: "approve", findings: [], files_reviewed: ["a.ts"], candidates: [cand], verdict_line: "Verdict: approve" } : nw(n)),
+    "review-fix": (n) => ({ outcome: "committed", changed: true, summary: `FIX${n}` }),
+  });
+  const third = prompt(long, "review-fix F1.1 #3");
+  assert.match(third, /Round 1:\n- \(unconfirmed\) b\.ts:9: maybe a race\nIts fixer: FIX1\nRound 2:\n- a\.ts:2: bug 2\nIts fixer: FIX2\n/);
 });

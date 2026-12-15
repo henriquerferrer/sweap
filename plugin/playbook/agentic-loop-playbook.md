@@ -674,7 +674,7 @@ Each item file carries `review-dimensions: [...]` frontmatter, drawn from the pr
   the **ui-design** skill, which orchestrates the project's UI process and
   composes the aesthetic-craft sub-skills. Two things carry teeth:
   - **Hard gate (blocks the PR):** the deterministic checks — axe a11y, keyboard/
-    focus + required empty/loading/error states, the "no arbitrary values"
+    focus + required empty/loading/error states proven by tests, the "no arbitrary values"
     token/primitive-reuse lint (raw hex / arbitrary utility values fail), and the
     **surface-contract structural checks**. The
     token-reuse lint **activates once the project's design system has shipped** —
