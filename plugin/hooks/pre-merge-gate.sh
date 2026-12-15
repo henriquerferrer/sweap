@@ -674,13 +674,13 @@ verify_pr() {
   #   - EVERY other state (CLEAN/BLOCKED/UNSTABLE/DIRTY/missing/UNKNOWN/anything)
   #     ⇒ ask the ground truth: how many commits is the head behind its base?
   #     `gh api repos/{owner}/{repo}/compare/<base>...<headOid> --jq .behind_by`
-  #     (gh resolves {owner}/{repo} from cwd). behind_by > 0 ⇒ deny with the rebase
+  #     (gh resolves {owner}/{repo} from cwd). behind_by > 0 ⇒ deny with the update
   #     recipe against the ACTUAL base branch; == 0 ⇒ fresh, fall through to allow.
   # Any uncertainty (missing base/head, compare error/timeout, non-numeric result)
   # denies recoverably — uncertainty is never an allow.
   mstate="$(printf '%s' "$json" | jq -r '(.mergeStateStatus // "") | ascii_upcase' 2>/dev/null)"
   if [ "$mstate" = "BEHIND" ]; then
-    emit_deny "merge-gate: PR #$pr is BEHIND the base branch (mergeStateStatus) — its green checks ran against an old base, so the combined state is unverified. Rebase (git fetch origin && git rebase origin/main && git push --force-with-lease), wait for CI to go green on the rebased head, then re-run the merge."
+    emit_deny "merge-gate: PR #$pr is BEHIND the base branch (mergeStateStatus) — its green checks ran against an old base, so the combined state is unverified. Update the branch (git fetch origin && git merge --no-edit origin/main, then a plain git push), wait for CI to go green on the new head, then re-run the merge."
     return 1
   fi
 
@@ -705,7 +705,7 @@ verify_pr() {
     return 1
   fi
   if [ "$behind" -gt 0 ]; then
-    emit_deny "merge-gate: PR #$pr is BEHIND base '$base' by $behind commit(s) — its green checks ran against an old base, so the combined state that would land is unverified (branch protection does not report this on free-plan repos; the compare API is the ground truth). Rebase (git fetch origin && git rebase origin/$base && git push --force-with-lease), wait for CI to go green on the rebased head, then re-run the merge."
+    emit_deny "merge-gate: PR #$pr is BEHIND base '$base' by $behind commit(s) — its green checks ran against an old base, so the combined state that would land is unverified (branch protection does not report this on free-plan repos; the compare API is the ground truth). Update the branch (git fetch origin && git merge --no-edit origin/$base, then a plain git push), wait for CI to go green on the new head, then re-run the merge."
     return 1
   fi
 

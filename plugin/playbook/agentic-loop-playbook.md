@@ -143,8 +143,8 @@ until terminal and can outlive the Bash timeout with nothing printed. A run GitH
 | `merged` | verify and clean up (below) |
 | `failed` | a red check, a gate deny or a refused merge — a FINDING first, not a retry |
 | `superseded` | the head moved — re-arm `watch` |
-| `behind` | the base moved — rebase the branch, push, re-arm |
-| `timed_out` | a finding: say which check never finished |
+| `behind` | the base moved — merge the base into the branch, push, re-arm |
+| `timed_out` | a finding: say which check never finished. `no run registered` is GitHub being slow: re-arm for up to half an hour first |
 | `undecidable` / `attended` | escalate: a human decides |
 | `held-by:<owner>` | another live watcher owns this PR — do not start a second |
 
@@ -948,9 +948,9 @@ may ADD dimensions it judges necessary; it may not remove tagged ones.
   succeeded on the current head), runs the merge gate itself, merges pinned to
   that head, and runs the post-merge hooks. One terminal word: `merged`;
   `failed` (red check / gate deny / merge refused — a finding, not a retry);
-  `superseded` (head moved — re-arm); `behind` (base moved — rebase, re-arm);
+  `superseded` (head moved — re-arm); `behind` (base moved — merge it in, re-arm);
   `undecidable` (expected set not computable, e.g. `paths:` — escalate);
-  `timed_out` (deadline passed — a finding); `attended` (a check needs a human);
+  `timed_out` (deadline passed — a finding; `no run registered` — re-arm first); `attended` (a check needs a human);
   `held-by:<owner>` (another live watcher owns the PR — don't start a second).
   On `failed`: a red run is a finding first. If you believe it is a flake,
   re-run it ONCE, by hand, through the driver — `sweap-merge rerun <n>
@@ -1023,9 +1023,10 @@ may ADD dimensions it judges necessary; it may not remove tagged ones.
   `gh pr create`. **For `gh pr merge` this is no longer instruction-only:** the
   `pre-merge-gate` `PreToolUse` hook mechanically denies `--admin`/`--repo`/`-R`
   on merges (and enforces greenness — see the Merge-gate section). The standing
-  instruction still governs `gh pr create` (not hooked). `git rebase` and
-  `git push --force-with-lease` on an item's own branch are routine loop verbs
-  (a BEHIND branch is updated that way).
+  instruction still governs `gh pr create` (not hooked). A BEHIND
+  branch is updated with `git merge origin/<base>` and a plain push: PRs are
+  squashed, so the merge commit never reaches the base, and no history is
+  rewritten.
 
 ## Attended items (planned human hand-offs)
 
@@ -1100,6 +1101,12 @@ diff — these members were not covered by this audit — and the gate verifies 
 from git rather than believing it: the id must have been `attended` at
 `range_head`, and its flip must touch nothing outside the backlog directory. The
 flip then lands in one ordinary PR alongside the declaration.
+
+**The one time to audit early on purpose is before a release.** When the open
+hand-off is the production release, the order above would audit after real users
+arrive. Run the audit last, just before the release: nothing checks code that
+merges between `range_head` and the flip. Add each harm-class follow-up to the
+release item's `depends_on` by hand, or it does not hold the release.
 
 **Never an escape hatch (mechanically, not just by rule).** An agent must never
 relabel its own stuck work as human work — escalate-don't-guess is unchanged:
