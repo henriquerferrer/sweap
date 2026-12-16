@@ -1282,5 +1282,76 @@ run_gate "$R" --check
 check "T75: a merge TREESAME on the item path but not on the directory => per-path flip is the later mainline commit, record invalid" 1
 check_out "T75: names F1.1 as completed outside the range" "FAIL: record .*F1\.1 completed outside"
 
+# T76: a one-seat record (0.52.0). Removed findings are listed after the blocks
+# in a `## Refuted (no disposition)` section of `- ` bullets, and the blocks carry
+# `refute_score:` / `route:` lines. The gate counts `^### ` over the whole body
+# and wants exactly one `^disposition:` per block, everything after the last
+# `### ` belonging to the last block, so the section must contain neither. No
+# gate change: this pins that the shape the workflow emits validates, and that
+# the two lines the workflow's sanitiser strips would each break it.
+R="$(new_repo t76)"
+base="$(head_sha "$R")"
+mk_item "$R" F1.1 'done'
+commit_all "$R"
+REFUTED_SECTION='## Refuted (no disposition)
+
+- Stale read · score 0.95 · one-reading · low · correctness · src/a.ts:3 — src/a.ts:9 returns early
+- Missing guard · score 0.7 · prover · low · authz · src/b.ts:1 — src/b.ts:4 checks the role
+'
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 4 2 2 "### 1. stale cache
+severity: medium
+lens: correctness
+refuted_votes: 0/1
+refute_score: 0.2
+proven: confirmed
+disposition: fix_pr #42
+
+### 2. race on save
+severity: low
+lens: concurrency
+refuted_votes: 1/1
+refute_score: 0.7
+route: escalated
+proven: unverifiable
+disposition: fix_pr #43
+
+$REFUTED_SECTION" "refute_seats: 1"
+commit_all "$R" record
+run_gate "$R" --check
+check "T76: a one-seat record with a Refuted bullet section validates" 0
+# The mutant a removed sanitiser would write: a bullet's evidence spilled onto its
+# own line as a heading. One more `### ` than confirmed findings.
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 4 2 2 "### 1. stale cache
+disposition: fix_pr #42
+
+### 2. race on save
+disposition: fix_pr #43
+
+## Refuted (no disposition)
+
+- Stale read · score 0.95 · one-reading — evidence
+### x
+" "refute_seats: 1"
+commit_all "$R" "mutant heading"
+run_gate "$R" --check
+check "T76b: a \`### \` line inside the Refuted section is counted as a block => invalid" 1
+check_out "T76b: names the block count" "3 finding block(s) but 2 distinct defect(s)"
+# And a spilled `disposition:` line lands in the LAST block, which then has two.
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 4 2 2 "### 1. stale cache
+disposition: fix_pr #42
+
+### 2. race on save
+disposition: fix_pr #43
+
+## Refuted (no disposition)
+
+- Stale read · score 0.95 · one-reading — evidence
+disposition: fix_pr #1
+" "refute_seats: 1"
+commit_all "$R" "mutant disposition"
+run_gate "$R" --check
+check "T76c: a \`disposition:\` line inside the Refuted section breaks the last block => invalid" 1
+check_out "T76c: names the last block" "finding block 2 needs exactly one disposition"
+
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]
