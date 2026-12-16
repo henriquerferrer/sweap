@@ -321,7 +321,8 @@ overrides only the keys that differ from the baked defaults. The keys:
 - **`test.url`** / **`test.seed`** — optional, read only by `/sweap:walkthrough`: the
   URL the acceptance pass opens (never production) and the ONE command allowed
   to create test data. Undeclared, `/sweap:walkthrough` opens nothing and seeds
-  nothing by itself — the human drives.
+  nothing by itself — the human drives. `/sweap:product-check`'s live arm may
+  also seed with `test.seed`, on its own throwaway copy.
 
 References to `ROADMAP.md`, the milestone prefix `F`, and `just …` recipe names
 below are the baked defaults; a project that overrides them reads its own values
@@ -1738,6 +1739,7 @@ in-flight branch at width 1 too, and a Free-plan repo never reports BEHIND.
 | `/sweap:board` (read-only viewer) | Local loopback page showing the live run (frontier/in-flight/open-PRs/hand-offs/blocked) + backlog + dep graph; derives state from item files + git + PRs, never writes | User runs; safe during autonomous runs |
 | `/sweap:handoff <id>` | Walks one `[attended]` hand-off with the human, then flips it to done through a gated PR on their explicit confirmation | User runs; interactive only |
 | `sweap-merge watch <n>` (`sweap-merge status`) | Background merge driver for one PR: waits on the base branch's expected checks pinned to the head, runs the merge gate, merges, runs the post-merge hooks; exits with one terminal word. Run via Bash `run_in_background: true`; Monitor optional. A bare command because the plugin's `bin/` is on the Bash tool's PATH — `$CLAUDE_PLUGIN_ROOT` is unset in a model-issued Bash call. Allowlist `Bash(sweap-merge:*)` | Claude (the session that owns the PR) |
+| `/sweap:product-check` | Checks the whole product on the default branch, from the roles the human picks, for what no per-screen or per-PR check sees (missing capabilities, navigation, lost context, unconfirmed destructive actions, business rules, roles): a code task walkthrough, a navigation-structure review and, when the e2e harness gives a throwaway local copy, a live task test, merged and verified into one report. Harm-class findings become gap notes; the human picks the rest. Offered at the release hand-off | User runs; interactive only |
 | `/sweap:unblock <id>` | Walks one `[blocked]` question with the human — prepares the fork, never answers it — then closes it through a gated PR (`todo` + authored spec, or `done`) | User runs; interactive only |
 | `sweap:run` (workflow) | The per-item loop held in a script: frontier before every item (`sweap-frontier`), one fresh implementer per item, the `merge-watcher` agent for the CI wait, a fresh fixer per red; strictly serial; `{ids, milestone}` scope it to the kickoff's batch and then one milestone. Pauses at a 5-hour limit (twice per run, interactive subscription session only), stops at a weekly wall, a dead agent or a red base; a relaunch is a fresh launch with the same args (the frontier is live) | The run session, from the goal's driver sentence; a human only pastes the goal |
 | `sweap-fleet` | Can the self-hosted runner fleet run this repo's CI: the label sets CI targets (from the newest run of each workflow) against the runners online, plus runner versions retiring within a week. Read-only JSON. The run's Resume stage, the `merge-watcher` and `/sweap:milestone` all ask it, so a dead fleet stops a run instead of queueing a PR per item | Claude (any stage), or the user |
