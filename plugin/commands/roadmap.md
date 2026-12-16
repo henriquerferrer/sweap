@@ -145,8 +145,9 @@ review is asked for:
    left before it, and never guesses which item it is.
    **If the milestone is UI-heavy, lock the surface contract here** — the
    cross-screen invariants every screen must share (page shell, container/card
-   width system, control-height scale, sticky regions, the overlay-vs-route
-   navigation model, breakpoints, required state coverage), plus its named
+   width system, control-height scale, sticky regions, the navigation model —
+   overlay or route, and each flow's openers and where save and close land
+   (`ui-design` §2) — breakpoints, required state coverage), plus its named
    exceptions. Three clauses are cheap and routinely skipped: the **archetype
    label** per feature area, taken from the `ui-design` §3 table (a structure —
    never a reference app, never a screenshot comparison), the **designated
