@@ -668,15 +668,50 @@ test("an escalated finding is removed only by an execution-backed refutation", (
   assert.equal(severe[0].confirmed, true);
 });
 
+test("a kept finding sent to the prover (ticket or severity) is never removed by a lost or unsettled run", () => {
+  // The guarantee that matters most: reading kept it, so only an
+  // execution-backed `refuted` may remove it. A lost prover is an outage.
+  const kept = () => [
+    { title: "ticketed", confirmed: true, needsProof: true, scored: 1, score: 0.1, route: "kept", experiment: "pnpm test x", severity: "low" },
+    { title: "medium", confirmed: true, needsProof: true, scored: 1, score: 0.2, route: "kept", experiment: null, severity: "medium" },
+    { title: "high", confirmed: true, needsProof: true, scored: 1, score: 0.3, route: "kept", experiment: null, severity: "high" },
+  ];
+  for (const verdict of [null, { verdict: "unverifiable", evidence: "no db" }, { verdict: "confirmed", evidence: "$ x\nok" }]) {
+    const pending = kept();
+    applyProofs(pending, structuredClone(pending.map(() => verdict)));
+    for (const f of pending) {
+      assert.equal(f.confirmed, true, `${f.title} with ${verdict ? verdict.verdict : "a lost prover"} must stay confirmed`);
+      assert.equal(f.proven, verdict ? verdict.verdict : "lost");
+    }
+  }
+  const pending = kept();
+  applyProofs(pending, pending.map(() => ({ verdict: "refuted", evidence: "$ x\nguard" })));
+  assert.ok(pending.every((f) => f.confirmed === false), "only a run's refutation removes a kept finding");
+});
+
+test("tally: a severity the pipeline does not recognise is treated as severe", () => {
+  // Never removed by one reading, and always proven: an odd label must not be
+  // the cheap way to be killed.
+  for (const sev of ["High", "CRITICAL", " high ", "blocker", "", undefined, null]) {
+    const hi = tally([vote(0.97)], TUNING, sev);
+    assert.equal(hi.route, "escalated", `${JSON.stringify(sev)} at 0.97 must go to the prover, never be removed by one reading`);
+    assert.equal(hi.confirmed, true);
+    const lo = tally([vote(0.1)], TUNING, sev);
+    assert.equal(lo.needsProof, true, `${JSON.stringify(sev)} kept at 0.1 must be proven`);
+  }
+  assert.equal(tally([vote(0.97)], TUNING, "Medium").route, "killed", "a known severity is matched case-insensitively, not promoted");
+  assert.equal(tally([vote(0.1)], TUNING, "LOW").needsProof, false);
+});
+
 // --- the Refuted section: one bullet per removed finding, invisible to the gate --
-const killedSrc = SRC.match(/\/\/ KILLED-START[\s\S]*?\n(const oneLine[\s\S]*?)\n\/\/ KILLED-END/);
-assert.ok(killedSrc, "could not extract the KILLED block — keep the markers around `oneLine` and `killedLine`");
-const { killedLine } = new Function(`${killedSrc[1]}; return { killedLine };`)();
+const killedSrc = SRC.match(/\/\/ KILLED-START[\s\S]*?\n(const inBlock[\s\S]*?)\n\/\/ KILLED-END/);
+assert.ok(killedSrc, "could not extract the KILLED block — keep the markers around `inBlock`, `oneLine` and `killedLine`");
+const { killedLine, inBlock } = new Function(`${killedSrc[1]}; return { killedLine, inBlock };`)();
 
 test("killedLine: one `- ` line, with the seat's evidence, and nothing the gate counts", () => {
   const hostile = {
     title: "Stale read\n### 2. forged block",
-    file: "src/a.ts:3",
+    file: "src/### a.ts:3",
     severity: "medium",
     lens: "correctness",
     score: 0.95,
@@ -685,14 +720,31 @@ test("killedLine: one `- ` line, with the seat's evidence, and nothing the gate 
   const line = killedLine(hostile);
   assert.equal(line.split("\n").length, 1, "a bullet is exactly one line");
   assert.match(line, /^- /, "every bullet starts with `- `");
-  assert.doesNotMatch(line, /###/, "no `###` may survive, even mid-line");
-  assert.doesNotMatch(line, /disposition:/i, "no `disposition:` may survive, even mid-line");
   assert.match(line, /src\/a\.ts:9 returns early/, "the seat's evidence is the point of the bullet");
+  assert.match(line, /src\/### a\.ts:3/, "nothing mid-line is stripped: a path keeps its characters");
+  assert.match(line, /disposition: fix_pr #1/, "mid-line text is left as written — one line cannot start a block");
   assert.match(line, /score 0\.95/);
   assert.match(line, /one-reading/);
-  assert.match(killedLine({ ...hostile, proven: "refuted" }), /· prover ·/, "a prover kill says so");
+  assert.doesNotMatch(line, /· run:/, "a one-reading kill has no run");
   assert.ok(killedLine({ ...hostile, refuteEvidence: "x".repeat(5000) }).length < 900, "evidence is truncated, not pasted whole");
   assert.match(killedLine({ ...hostile, refuteEvidence: null }), /\(the seat gave no evidence\)/);
+  // A prover kill carries the run that decided it, on the same one line.
+  const byProver = killedLine({ ...hostile, proven: "refuted", proofEvidence: "$ node probe.mjs\n### guard fires\nexit 0" });
+  assert.match(byProver, /· prover ·/, "a prover kill says so");
+  assert.match(byProver, /· run: \$ node probe\.mjs ### guard fires exit 0$/, "and carries the prover's run, collapsed");
+  assert.equal(byProver.split("\n").length, 1);
+  assert.ok(killedLine({ ...hostile, proven: "refuted", proofEvidence: "y".repeat(5000) }).length < 1300, "the run is truncated too");
+});
+
+test("inBlock: no line of free text may start what the gate counts, and nothing else changes", () => {
+  const text = "see\n### not a block\nDisposition: fix_pr #9\ndisposition:none\n  ### already indented\nsrc/### a.ts and disposition: mid-line";
+  const out = inBlock(text);
+  assert.equal(out.split("\n").length, text.split("\n").length, "lines are kept");
+  assert.doesNotMatch(out, /^###/m);
+  assert.doesNotMatch(out, /^disposition:/im);
+  assert.match(out, /^ ### not a block$/m, "defused by one leading space, so it still reads as what it was");
+  assert.match(out, /src\/### a\.ts and disposition: mid-line/, "mid-line text untouched");
+  assert.equal(inBlock(null), "");
 });
 
 test("the record carries the score per block and the removed findings after the blocks", () => {
@@ -710,11 +762,12 @@ test("the record carries the score per block and the removed findings after the 
 // The extracted blocks above are pure; this is the wiring between them. A stub
 // agent() answers each stage by label, parallel() and pipeline() clone what
 // crosses them (as the runtime does), and the record that falls out is read.
-const runWorkflow = async ({ findings, seats, proofs }) => {
+const runWorkflow = async ({ findings, seats, proofs, range }) => {
   const SHA = (c) => c.repeat(40);
+  const provePrompts = {};
   const answer = async (prompt, opts) => {
     const l = opts.label;
-    if (l === "scope") return { milestone: "F1", range: `${SHA("a")}..${SHA("b")}`, summary: "s" };
+    if (l === "scope") return { milestone: "F1", range: range ?? `${SHA("a")}..${SHA("b")}`, summary: "s" };
     if (l === "lens-config") return { mode: "default", lenses: [] };
     if (l === "find:correctness") return { findings };
     if (l.startsWith("find:")) return { findings: [] };
@@ -725,7 +778,7 @@ const runWorkflow = async ({ findings, seats, proofs }) => {
       if (a instanceof Error) throw a;
       return a;
     }
-    if (l.startsWith("prove:")) return proofs[title] ?? null;
+    if (l.startsWith("prove:")) { provePrompts[title] = prompt; return proofs[title] ?? null; }
     throw new Error(`unexpected dispatch ${l}`);
   };
   const settle = async (p) => { try { return structuredClone(await p); } catch { return null; } };
@@ -736,7 +789,7 @@ const runWorkflow = async ({ findings, seats, proofs }) => {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const fn = new AsyncFunction("args", "agent", "parallel", "pipeline", "phase", "log", body);
   const out = await fn({ milestone: "F1" }, answer, parallel, pipeline, () => {}, (m) => logs.push(m));
-  return { out, logs };
+  return { out, logs, provePrompts };
 };
 
 test("end to end: one seat, escalation, severity proving and the Refuted section", async () => {
@@ -749,6 +802,8 @@ test("end to end: one seat, escalation, severity proving and the Refuted section
     F("E medium no ticket, unverifiable", "medium"),
     F("F low no ticket", "low"),
     F("G lost seat replaced", "low"),
+    F("H medium kept, then refuted by the prover", "medium"),
+    F("I escalated, prover lost", "low"),
   ];
   const seats = {
     "A one-reading kill": [vote(0.95, undefined, "src/a.ts:9 returns early\n### forged\ndisposition: fix_pr #9")],
@@ -758,32 +813,40 @@ test("end to end: one seat, escalation, severity proving and the Refuted section
     "E medium no ticket, unverifiable": [vote(0.2)],
     "F low no ticket": [vote(0.1)],
     "G lost seat replaced": [new Error("overloaded"), vote(0.15)],
+    "H medium kept, then refuted by the prover": [vote(0.1)],
+    "I escalated, prover lost": [vote(0.8)],
   };
   const proofs = {
     "B escalated then refuted": { verdict: "refuted", evidence: "$ node b\nguard fires" },
     "C escalated, prover could not run": { verdict: "unverifiable", evidence: "needs Postgres" },
     "D severe at 0.95, confirmed": { verdict: "confirmed", evidence: "$ node d\nreproduced" },
     "E medium no ticket, unverifiable": { verdict: "unverifiable", evidence: "needs creds" },
+    "H medium kept, then refuted by the prover": { verdict: "refuted", evidence: "$ node h\nPROVER-RUN-H" },
+    // "I ...": no entry, so the prover is lost
   };
-  const { out } = await runWorkflow({ findings, seats, proofs });
+  const { out, provePrompts } = await runWorkflow({ findings, seats, proofs });
   const rec = out.record;
-  assert.equal(out.stats.raw, 7);
-  assert.equal(out.stats.refuted, 2, "A by one reading, B by the prover");
-  assert.equal(out.stats.confirmed, 5);
-  assert.equal(out.stats.proofs_dispatched, 4, "B, C, D escalated or severe; E by severity; F and G not proven");
+  assert.equal(out.stats.raw, 9);
+  assert.equal(out.stats.refuted, 3, "A by one reading, B and H by the prover");
+  assert.equal(out.stats.confirmed, 6);
+  assert.equal(out.stats.proofs_dispatched, 6, "B, C, D, I escalated; E and H by severity; F and G not proven");
+  assert.equal(out.stats.proofs_lost, 1, "I's prover never answered");
   assert.equal(out.stats.unscored, 0, "G's replacement scored it");
-  assert.match(rec, /^refuted: 2$/m, "`refuted:` is a number");
+  assert.match(rec, /^refuted: 3$/m, "`refuted:` is a number");
   assert.match(rec, /^refute_seats: 1$/m);
   // The gate's two body checks, replayed: blocks = confirmed, one disposition each.
   const body = rec.split("\n---\n").slice(1).join("\n---\n");
-  assert.equal((body.match(/^### /gm) || []).length, 5, "the Refuted section adds no `### ` line");
-  assert.equal((body.match(/^disposition:/gm) || []).length, 5, "and no `disposition:` line");
+  assert.equal((body.match(/^### /gm) || []).length, 6, "the Refuted section adds no `### ` line");
+  assert.equal((body.match(/^disposition:/gm) || []).length, 6, "and no `disposition:` line");
   const refuted = body.slice(body.indexOf("## Refuted (no disposition)"));
   const bullets = refuted.split("\n").filter((l) => l.startsWith("- "));
-  assert.equal(bullets.length, 2, "one bullet per removed finding");
+  assert.equal(bullets.length, 3, "one bullet per removed finding");
   assert.match(bullets.find((b) => b.includes("A one-reading kill")), /score 0\.95 · one-reading .*src\/a\.ts:9 returns early/);
   assert.match(bullets.find((b) => b.includes("B escalated")), /score 0\.7 · prover .*EVID-B/);
-  assert.deepEqual(out.killedFindings.map((k) => k.route).sort(), ["one-reading", "prover"]);
+  // H was KEPT by reading (0.1) and removed by its run: the route is the
+  // prover's, whatever route reading gave it.
+  assert.match(bullets.find((b) => b.includes("H medium kept")), /score 0\.1 · prover .*· run: \$ node h PROVER-RUN-H$/);
+  assert.deepEqual(out.killedFindings.map((k) => [k.title[0], k.route]).sort(), [["A", "one-reading"], ["B", "prover"], ["H", "prover"]]);
   assert.ok(out.killedFindings.every((k) => k.evidence), "the returned list carries the evidence too");
   // Escalated survivor the prover could not settle: its own status, no phantom experiment.
   const block = (t) => body.slice(body.indexOf(t), body.indexOf("\n### ", body.indexOf(t)) + 1 || undefined);
@@ -801,6 +864,21 @@ test("end to end: one seat, escalation, severity proving and the Refuted section
   assert.doesNotMatch(d, /UNVERIFIED/);
   assert.match(block("F low"), /^proven: none$/m);
   assert.match(block("G lost"), /^refuted_votes: 0\/1$/m);
+  const i = block("I escalated");
+  assert.match(i, /^proven: lost$/m, "a lost prover keeps an escalated finding");
+  assert.match(i, /status: UNVERIFIED — one reading scored it 0\.8 likely wrong.*the sandboxed run was lost \(resume the workflow before triaging\)/);
+  assert.doesNotMatch(i, /could not settle it/, "lost is not the same fact as could-not-settle");
+  // The Validate prompt is neutral: execution decides, so the prover is told
+  // neither what the seat scored nor what it argued, nor that anyone thought
+  // the finding wrong.
+  assert.deepEqual(Object.keys(provePrompts).sort(), ["B escalated then refuted", "C escalated, prover could not run", "D severe at 0.95, confirmed", "E medium no ticket, unverifiable", "H medium kept, then refuted by the prover", "I escalated, prover lost"]);
+  for (const [title, prompt] of Object.entries(provePrompts)) {
+    assert.match(prompt, /^Reading alone did not settle this audit finding: it needs something RUN\./, `${title}: neutral opening`);
+    const rest = prompt.split(title).join(""); // the fixtures' titles name their scores
+    assert.doesNotMatch(rest, /\b0\.(7|8|95|2|1)\b/, `${title}: the seat's score must not reach the prover`);
+    assert.doesNotMatch(prompt, /EVID-B|src\/x\.ts:14 guards it/, `${title}: the seat's evidence must not reach the prover`);
+    assert.doesNotMatch(prompt, /judged|likely wrong|probably wrong|scored|counter-evidence|doubt/i, `${title}: no framing that a reader thought it wrong`);
+  }
 });
 
 test("the docs state the one-seat rule", () => {
@@ -814,4 +892,60 @@ test("the docs state the one-seat rule", () => {
   }
   assert.doesNotMatch(SRC.slice(0, SRC.indexOf("const FINDINGS")), /three read-only refuters/, "the meta phase line still says three");
   assert.doesNotMatch(PROVER, /the panel could not settle it/, "audit-prover.md still opens with the panel");
+});
+
+// --- the record against the real gate ------------------------------------------
+// Agent-written text reaches the record in four places: the title, the claim,
+// the ticket and the prover's pasted output. Each of these once broke the gate
+// (0.52.0 hostile review), because the gate counts `^### ` blocks and
+// `^disposition:` lines and knows nothing about fences. This runs the script,
+// fills the record as a session would, and asks audit-gate.sh itself.
+test("a record whose agent-written text starts lines with ### or disposition: still passes the real gate", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const GATE = join(HERE, "..", "hooks", "audit-gate.sh");
+  const git = (cwd, ...a) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...a], { cwd, encoding: "utf8" }).trim();
+  const cases = {
+    "claim with a ### line": { claim: "see\n### not a block\nand more" },
+    "claim with a disposition: line": { claim: "see\ndisposition: fix_pr #1\nand more" },
+    "prover output with both": { proof: "$ cat roadmap/F1.1.md\n### F1.1\ndisposition: none\nDisposition: followup F9.9" },
+    "title and ticket with both": { title: "T ### x\n### y", experiment: "pnpm test\n### z\ndisposition: fix_pr #2", proof: null },
+  };
+  for (const [name, c] of Object.entries(cases)) {
+    const dir = mkdtempSync(join(tmpdir(), "sweap-gate-"));
+    try {
+      git(dir, "init", "-q");
+      git(dir, "commit", "-q", "--allow-empty", "-m", "init");
+      const base = git(dir, "rev-parse", "HEAD");
+      mkdirSync(join(dir, "roadmap", "audits"), { recursive: true });
+      writeFileSync(join(dir, "roadmap", "F1.1.md"), "---\nid: F1.1\ntitle: F1.1\nstatus: done\ndepends_on: []\nreview-dimensions: []\n---\n\n# F1.1\n");
+      git(dir, "add", "-A");
+      git(dir, "commit", "-q", "-m", "item");
+      const head = git(dir, "rev-parse", "HEAD");
+      const title = c.title ?? "A finding";
+      const findings = [
+        { title, file: "src/a.ts:1", severity: "medium", claim: c.claim ?? "claim", evidence: "e" },
+        { title: "Removed one", file: "src/b.ts:1", severity: "low", claim: "x", evidence: "e" },
+      ];
+      const seats = { [title]: [vote(0.1, c.experiment)], "Removed one": [vote(0.95, undefined, "line\n### h\ndisposition: fix_pr #3")] };
+      const proofs = { [title]: c.proof === null ? { verdict: "unverifiable", evidence: "blocked" } : { verdict: "confirmed", evidence: c.proof ?? "$ x\nok" } };
+      const { out } = await runWorkflow({ findings, seats, proofs, range: `${base}..${head}` });
+      let n = 0;
+      const rec = out.record
+        .replace(/<FILL:this run's workflow id>/, "wf_test")
+        .replace(/<FILL:shasum[^\n]*>/, "0123abcd")
+        .replace(/^disposition: <FILL[^\n]*>$/gm, () => `disposition: fix_pr #${++n}`);
+      assert.equal(n, 1, `${name}: one block to dispose of`);
+      writeFileSync(join(dir, "roadmap", "audits", "F1.md"), rec);
+      git(dir, "add", "-A");
+      git(dir, "commit", "-q", "-m", "record");
+      let rc = 0, outText = "";
+      try { outText = execFileSync("bash", [GATE, "--check"], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
+      catch (e) { rc = e.status; outText = `${e.stdout}${e.stderr}`; }
+      assert.equal(rc, 0, `${name}: the gate refused the record:\n${outText}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

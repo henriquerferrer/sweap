@@ -1656,12 +1656,14 @@ Hard-won rules for the required check, WHERE ONE IS AVAILABLE (research memo,
 
 **UI audit (UI-heavy milestones).** When a completed milestone carries
 product-visible UI, run a **UI audit** at the boundary alongside the code audit,
-per the ui-design skill. It mirrors this workflow's finder→refute shape but with
+per the ui-design skill. It borrows this workflow's finder→refute shape but with
 UI lenses (visual distinctiveness, hierarchy/density, interaction & state
 coverage, design-system consistency, a11y): **independent, anonymized critics**
 (an ensemble, never a consensus-seeking debate), **comparative/pairwise** judging
 against the committed internal exemplar first and Mobbin references second
-(when available), and **independent refutation, majority-survives**. Confirmed
+(when available), and **independent refutation, majority-survives** (the UI
+axis keeps its own majority of critics; the code workflow above moved to one
+seat plus the prover in 0.52.0). Confirmed
 findings triage into the same three buckets and auto-fold into the next
 `/sweap:milestone` run — aesthetic findings as ratchet/roadmap items, a11y findings with
 gate weight.

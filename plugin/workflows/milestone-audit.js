@@ -478,10 +478,17 @@ const tally = (refutations, tuning, severity) => {
   // is a drain into the cheapest outcome — the exact failure being deleted. The
   // schema is the enforcement; this function is arithmetic.
   const tickets = votes.map((v) => String(v.experiment ?? '').trim()).filter(Boolean)
+  // The schema's enum is lowercase, but routing must not lean on that: a
+  // severity it does not recognise (cased oddly, misspelt, missing) is treated
+  // as severe — never removed by one reading, always proven. Failing open here
+  // would make an unknown label the cheapest way to be killed.
+  const sev = String(severity ?? '').trim().toLowerCase()
+  const unknown = !['critical', 'high', 'medium', 'low'].includes(sev)
+  const severe = unknown || SEVERE.includes(sev)
   // Strictly greater, both cuts: "answer only if you are > t confident".
   const route =
     s === null ? 'unscored'
-    : s > t.killAlone && !SEVERE.includes(severity) ? 'killed'
+    : s > t.killAlone && !severe ? 'killed'
     : s > t.refutedAt ? 'escalated'
     : 'kept'
   const killed = route === 'killed'
@@ -489,7 +496,7 @@ const tally = (refutations, tuning, severity) => {
   // An escalated finding is ALWAYS proven: its fate is the prover's verdict.
   const needsProof =
     route === 'escalated' ||
-    (route === 'kept' && (tickets.length >= t.proofTickets || PROVEN.includes(severity)))
+    (route === 'kept' && (tickets.length >= t.proofTickets || unknown || PROVEN.includes(sev)))
   return {
     // Provisional for an escalated finding: applyProofs clears it only on an
     // execution-backed `refuted`, and every other outcome keeps it.
@@ -779,20 +786,33 @@ confirmed.sort((a, b) => order[a.severity] - order[b.severity])
 const SWEAP_FORMAT = 1
 
 // KILLED-START — extracted and evaluated by milestone-audit.test.mjs, like TALLY.
-// ONE LINE PER REMOVED FINDING, AND NOTHING THE GATE COUNTS. audit-gate.sh
-// counts every `^### ` line in the body as a finding block, and wants exactly
-// one `^disposition:` line per block, with everything after the last `### `
-// belonging to the last block. A removed finding has no block and no
-// disposition, so its bullet must never start a line with either: every field
-// is collapsed onto the one `- ` line, and both patterns are stripped from it
-// whatever a finder or a seat wrote. Keep it pure; it must reference nothing
-// outside the markers.
+// NO FREE TEXT MAY START A LINE WITH WHAT THE GATE COUNTS. audit-gate.sh counts
+// every `^### ` line in the body as a finding block and wants exactly one
+// `^disposition:` line per block, everything after the last `### ` belonging to
+// the last block; it knows nothing about code fences. Titles, claims, tickets,
+// seat evidence and prover output are all agent-written, and since 0.52.0 every
+// surviving medium-or-higher finding carries raw prover output, so a prover
+// that ran `cat` on a markdown file was enough to break a record (reproduced in
+// the 0.52.0 hostile review). Two shapes, both pure:
+//   inBlock — multi-line text kept as lines; one leading space defuses a line
+//             that would start with either pattern (CommonMark still renders a
+//             heading indented by one space as a heading).
+//   oneLine — everything on one line: whitespace collapsed, then inBlock for
+//             the one line start left. Nothing mid-line is touched, so a path
+//             such as `src/### a.ts` survives as written.
+// A removed finding has no block and no disposition: its bullet is one `- `
+// line. Keep this block pure; it must reference nothing outside the markers.
+const inBlock = (v) => String(v ?? '').replace(/^(?=#{3}|disposition:)/gim, ' ')
 const oneLine = (v, max) => {
-  const t = String(v ?? '').replace(/\s+/g, ' ').replace(/#{3,}\s*/g, '').replace(/disposition:\s*/gi, 'disposition ').trim()
+  const t = inBlock(String(v ?? '').replace(/\s+/g, ' ').trim())
   return t.length > max ? `${t.slice(0, max - 1)}…` : t
 }
+// A prover kill also carries the run that decided it: the seat's reading may
+// have argued the finding was true, and the decisive evidence otherwise
+// reaches git nowhere.
 const killedLine = (f) =>
-  `- ${oneLine(f.title, 160)} · score ${f.score ?? 'none'} · ${f.proven === 'refuted' ? 'prover' : 'one-reading'} · ${oneLine(f.severity, 10)} · ${oneLine(f.lens, 40)} · ${oneLine(f.file, 160)} — ${oneLine(f.refuteEvidence, 300) || '(the seat gave no evidence)'}`
+  `- ${oneLine(f.title, 160)} · score ${f.score ?? 'none'} · ${f.proven === 'refuted' ? 'prover' : 'one-reading'} · ${oneLine(f.severity, 10)} · ${oneLine(f.lens, 40)} · ${oneLine(f.file, 160)} — ${oneLine(f.refuteEvidence, 300) || '(the seat gave no evidence)'}` +
+  (f.proven === 'refuted' ? ` · run: ${oneLine(f.proofEvidence, 300) || '(the prover pasted nothing)'}` : '')
 // KILLED-END
 const [rangeBase = '<FILL:range_base>', rangeHead = '<FILL:range_head>'] = String(scope?.range ?? '').split('..')
 const lensMode = lensConfig?.mode === 'default-plus' ? 'default-plus' : lensConfig?.mode === 'explicit' ? 'explicit' : 'default'
@@ -875,7 +895,7 @@ const record = [
     // test) keeps the confirmed list honest about what it is claiming.
     const unproven = isUnverified(f)
     return [
-      `### ${i + 1}. ${f.title}`,
+      `### ${i + 1}. ${oneLine(f.title, 300)}`,
       `severity: ${f.severity}`,
       `lens: ${f.lens}`,
       // How the seat scored it and what execution said, side by side. This is
@@ -901,7 +921,7 @@ const record = [
                   : `status: UNVERIFIED — reading did not dispute it (score ${f.score}), its severity sends it to a run anyway, and ${f.proven === 'lost' ? 'the sandboxed run was lost (resume the workflow before triaging)' : 'the sandboxed run could not settle it'}`,
             ...(f.experiment
               ? [
-                  `experiment: ${f.experiment}`,
+                  `experiment: ${oneLine(f.experiment, 2000)}`,
                   `disposition: <FILL: followup <id> — an item that writes the experiment above; use fix_pr/blocked only if you have verified it yourself>`,
                 ]
               : [`disposition: <FILL: followup <id> — an item that settles the claim by running it; use fix_pr/blocked only if you have verified it yourself>`]),
@@ -910,9 +930,9 @@ const record = [
       '',
       `file: ${f.file}`,
       '',
-      f.claim,
+      inBlock(f.claim),
       '',
-      ...(f.proofEvidence ? [`Sandboxed run:`, '', '```', f.proofEvidence, '```', ''] : []),
+      ...(f.proofEvidence ? [`Sandboxed run:`, '', '```', inBlock(f.proofEvidence), '```', ''] : []),
     ]
   }),
   // REMOVED FINDINGS ARE WRITTEN DOWN. They used to leave no text, which was
