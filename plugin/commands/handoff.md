@@ -32,7 +32,10 @@ touch any other status. A `[blocked]` item is a *question* awaiting a
    `/sweap:milestone-audit <M>` now (the playbook's "If you audit early
    anyway"). Their call; a "no" is fine.
 
-   When the hand-off is the release itself, also offer `/sweap:product-check` (the whole product, from its users' roles, before they meet it), unless the last three reports under `<backlog.dir>product-checks/` each say `major: 0`. Offer it once; a "no" is fine.
+   When the hand-off is the release itself, also offer `/sweap:product-check`
+   (the whole product, from its users' roles, before they meet it), unless the
+   last three reports under `<backlog.dir>product-checks/` each say `major: 0`.
+   Offer it once; a "no" is fine.
 
 2. **Walk the steps.** Take the `## Hand-off` steps one at a time. **Do every
    part an agent legitimately can** — write the config file or `.env` line once

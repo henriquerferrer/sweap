@@ -318,11 +318,12 @@ overrides only the keys that differ from the baked defaults. The keys:
   check-in), not an item — the items run inside the workflow — so the bound is
   a backstop against a session relaunching a stopped workflow forever, not a
   measure of work.
-- **`test.url`** / **`test.seed`** — optional, read only by `/sweap:walkthrough`: the
-  URL the acceptance pass opens (never production) and the ONE command allowed
-  to create test data. Undeclared, `/sweap:walkthrough` opens nothing and seeds
-  nothing by itself — the human drives. `/sweap:product-check`'s live arm may
-  also seed with `test.seed`, on its own throwaway copy.
+- **`test.url`** / **`test.seed`** — optional: the URL `/sweap:walkthrough`'s
+  acceptance pass opens (never production) and the ONE command allowed to create
+  test data. Undeclared, `/sweap:walkthrough` opens nothing and seeds nothing by
+  itself — the human drives. `/sweap:product-check`'s live arm uses `test.seed`
+  only when it takes the per-run database from the environment; otherwise it
+  seeds through the UI.
 
 References to `ROADMAP.md`, the milestone prefix `F`, and `just …` recipe names
 below are the baked defaults; a project that overrides them reads its own values
