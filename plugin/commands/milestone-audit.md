@@ -23,6 +23,11 @@ the record they land in does not parse. In order:
    audit is not legal there; merge first.)
 5. Land record + follow-up items + index update in ONE PR through the gate.
 
+**And launch the product check as soon as the Workflow returns** (before
+triage, so it runs while you triage; see "The product check" below). It is part
+of the milestone's end, never part of this command's deliverable: the record
+does not wait for it, and it never waits for the record.
+
 Step 3 is the one that has actually failed in the field: a consumer repo's F9
 record landed as pure prose with no frontmatter at all, and the miss went
 unnoticed for days. If the Workflow's return value has no `record` field you are
@@ -211,6 +216,50 @@ the gate demands `finders_reporting: >= 1`, because a zero-findings record and a
 record from a run whose finders all died are the same document otherwise. The
 Workflow emits that key; if you are hand-writing a record and cannot honestly
 fill it, the audit did not run and the answer is to run it, not to fill it in.
+
+## The product check (launched here, never waited on)
+
+The audit reads code lens by lens; the product check reads the product role by
+role, for what no per-screen or per-PR check sees (a missing capability, a
+navigation dead end, an unconfirmed destructive action, a role surprise). It
+runs unattended at every milestone end, here, and its method lives in the
+`sweap:product-check-workflow` and its agents.
+
+1. **When the audit Workflow has returned** (whatever it found), look in
+   `.claude/sweap-run.md` for a `product_check: <milestone> <sha7> <run id>`
+   line. If there is one for this milestone and this commit, **resume that run**
+   (`resumeFromRunId`) instead of launching; never a fresh relaunch. Otherwise
+   launch it, args as an object:
+   `Workflow({name: "sweap:product-check-workflow", args: {milestone: "<id>", sha: "<the head of the range the audit returned>", audit_findings: [{title, file} of every confirmed finding], launched_by: "audit"}})`.
+   It reads the commit the audit read, and its live arm starts after the
+   audit's provers are done, so it never competes with them for the machine,
+   the database server or the e2e port range.
+2. **Record it at once**: append `product_check: <milestone> <sha7> <run id>`
+   to `.claude/sweap-run.md` when a milestone run is recorded there. Outside a
+   run (an audit run by hand) do not create that file — its presence tells the
+   hooks a run is active — and say the run id in chat instead.
+3. **Do not wait for it.** Triage, write the record and land it as above. When
+   the check returns — `report`, `partial`, `no-surface`, `already-done` or
+   `stopped` with a reason — append its status to that line
+   (`... <run id> <status>`), and say its status, live status and report path in
+   the summary. A `stopped` one, or one that returns `written: false` (its
+   report is only in the return value), is resumed once by run id; stopped
+   again, record the reason and move on. If its return carries `notify`, send that text as a
+   push notification when `notify` is `push`, else say it.
+4. **Land its report after the record** — `sweap-product-check land
+   <state_dir>` from the primary checkout once the record PR has merged, then
+   `sweap-merge watch <n>`. `land` exits 3 while the record is not on the
+   default branch (during audit debt CI reds every PR). If this session ends
+   first, the next `/sweap:milestone` kickoff lands it. Never wait on that PR:
+   the milestone is done when the check has returned with its run id recorded.
+
+The check files its own notes through that PR, one per problem: a verified
+security or data-loss defect, or wrong-data this milestone introduced or
+regressed, as a `gap` note for the kickoff's harm triage; every other verified
+critical or major problem and every "is this deliberate?" question as a
+`direction` note with `review: required`. A problem this audit already holds
+on the same commit is reported, never filed twice — that is what
+`audit_findings` is for.
 
 Post a summary quoting the Workflow's returned `{milestone, range, stats}`
 verbatim plus lenses used and where each confirmed finding landed (fix-PR link,

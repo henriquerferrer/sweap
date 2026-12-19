@@ -66,9 +66,12 @@ audited the WRONG milestone. That is why this resolves mechanically.
    without a running app is not a session. If it will not come up, say so and
    stop. Prefer the project's recorded launch recipe (Claude Code's `/run`
    skill) over inventing one.
-3. **Read what already found things** — the milestone's item files and
-   `<backlog.dir>audits/<M>.md` if it exists. Say how many findings the audit
-   already booked. That is the honest prior on what is left, and it stops the
+3. **Read what already found things** — the milestone's item files,
+   `<backlog.dir>audits/<M>.md` if it exists, and the product check's latest
+   report (`sweap-product-check latest <M>` prints its path; it runs unattended
+   at every milestone end). Say how many findings the audit and the product
+   check already booked. Read them yourself and keep them out of what you tell
+   the human: they are your prior, not their script. That is the honest prior on what is left, and it stops the
    session re-reporting known work.
 4. **Prefer a fresh session, and say so once.** If this session implemented any
    of the milestone's items, recommend running `/sweap:walkthrough` in a new one: *"a fresh

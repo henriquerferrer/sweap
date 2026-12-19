@@ -128,6 +128,28 @@ review is asked for:
    has no harm class) waits here too.
    Each becomes an item, a line in an item's spec, or a `declined:` — never
    silently nothing.
+   **Product-check notes** (`product_check_key:` in the frontmatter, `review:
+   required` on the direction ones) come from the unattended product check that
+   runs at every milestone end; its report is under
+   `<backlog.dir>product-checks/`. Offer them as ONE batched list, each with
+   exactly these four answers, and do what the answer says:
+   - **Fix now** → a follow-up item: mint the id with `nextItemId` against the
+     note's `milestone_hint:`, `status: todo`, `followup_of: <that milestone>`,
+     `approved_by: human` (so the kickoff's harm-bar pass never parks what a
+     human approved), `harm:` and `## Harm` only when the problem has a class,
+     and a real Spec and Acceptance written from the note. It drains
+     debt-first at the next `/sweap:milestone`. Archive the note
+     `promoted_to: <id>`.
+   - **In a named future milestone** → an item in that milestone (`nextItemId`
+     against it), no `followup_of:`; archive the note `promoted_to: <id>`.
+   - **Deliberate** → write one line into the project's surface contract
+     (`ui.contract`, default `docs/ui/surface-contract.md`; create a
+     `## Deliberate choices` section if it has none) naming the behaviour and
+     why it was chosen, so the check's readers see it and stop asking; archive
+     the note `declined: deliberate — <contract path>`.
+   - **Drop** → archive the note `declined: dropped — <the human's reason>`.
+   A note the human does not answer stays open; the next check updates it
+   instead of filing a second one, and every kickoff lists it again.
    **Ask, explicitly, what in this milestone is NOT an agent's to do** —
    credentials, an account, hardware, a legal identity, a third-party approval,
    a taste call. Every answer becomes its own `status: attended` item file with
