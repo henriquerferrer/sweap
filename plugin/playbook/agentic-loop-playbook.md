@@ -1275,8 +1275,9 @@ workflow** (correctness, authz/security, data-integrity, concurrency/races,
 test-integrity, api-contract), optionally extended with **domain lenses the
 project appends via `audit.lenses`** (the preferred `default + [...]` form), or
 replaced entirely by an explicit list when the project deliberately wants a
-custom set — and adversarially refutes every finding — only majority-surviving
-findings are reported. It exists to catch what per-PR review structurally
+custom set — and adversarially refutes every finding — only surviving findings
+are reported, and the ones it removed are listed in the record with the evidence
+that removed them. It exists to catch what per-PR review structurally
 cannot: cross-feature interactions, systemic patterns, and plan-level mistakes.
 
 **A panel that stopped answering is resumed, not written up.** The audit is a
@@ -1378,11 +1379,23 @@ asserted to a third party is not a guarantee.**
 A refuter returns four things about a finding, every time: the `path:line`
 spans it actually read, the code it found bearing on the claim, what would
 falsify its own answer, and `confidence` — its probability, 0 to 1, that the
-finding is **wrong**. It does not return a label. The pipeline cuts: a
-refutation is a score strictly above `TUNING.refutedAt` (**0.5**), and
-`TUNING.killVotes` (**2**) of the three seats kill a finding. Both numbers live
-in one `TUNING` block in the workflow, and the prompt interpolates them so it
-can never quote a stale price.
+finding is **wrong**. It does not return a label. **One seat** reads each
+finding (a lost seat is replaced once), and the pipeline cuts on its score:
+
+- strictly above `TUNING.killAlone` (**0.9**) and the finding is low or
+  medium: removed by that one reading;
+- any other score strictly above `TUNING.refutedAt` (**0.5**), including a high
+  or critical one above 0.9: **escalated** to the prover. Only the prover's
+  execution-backed `refuted` removes it; `confirmed`, `unverifiable` or a lost
+  prover keeps it (the last two as UNVERIFIED, with the score shown);
+- at or below 0.5: kept, and proven anyway if the seat filed a ticket or the
+  finding is **medium or higher**.
+
+The numbers live in one `TUNING` block in the workflow. The seat's prompt
+interpolates `refutedAt` and its payoff, says it is the only reader, and says
+nothing about the escalation band: a seat told that a middle score goes to an
+experiment has a free place to put doubt, which is how a third label once took
+the kill rate from 63% to 2.7%.
 
 Why a score rather than labels: the three-valued `refuted`/`stands`/`unverifiable`
 verdict put the decision boundary inside the model, priced its options
@@ -1407,22 +1420,32 @@ scoring axis is the whole point: a ticket cannot take probability mass from a
 score the way a third label takes it from the other two. One ticket routes
 (`TUNING.proofTickets`).
 
-**Why the kill threshold is still 2.** Not because it is known to be right —
-there is a real argument for 1 (under documented positive bias an agreeable
-majority is the failure mode, and the paper making that case proposes a
-minority veto), but the same paper says the optimal threshold "requires a
-calibration set with ground-truth labels", and flipping it on intuition re-rolls
-the dice that produced 63% and 2.7%. What is fixed is the *renormalisation*:
-never "a majority of votes cast", because that lets two lost votes promote the
-third refuter to a majority of one. Lost and unscored votes are excluded from
-the numerator with the threshold left where it is. **The next piece of work is
-the labeled set** — seeded known-bad and known-good findings — and until it
-exists no kill rate can be called right or wrong.
+**Why one seat, and why 0.9.** Until 0.52.0 three seats voted and two above 0.5
+killed. The labeled set that rule was waiting for was built on 2026-12-15 (24
+seeded findings, 12 known true and 12 known false, plus 231 production seat
+scores from three consumer audits), and seats 2 and 3 turned out to be replicas
+of seat 1: within-finding spread at most 0.08 on the seeds and 0.15 in
+production, and no finding whose outcome they changed. Same-model readers share
+their errors; the capability worth escalating to is execution. The 0.9 cut is
+an **empirical bet, not a guarantee**: no true finding, seeded or real, has
+scored above 0.30, and false ones mostly score 0.86–0.97. Its job is cost — it
+decides which clearly-false findings skip a sandbox — and severity overrides
+it. What one seat loses is tickets (6 of 68 ticketed production findings were
+ticketed only by seat 2 or 3), which is why every surviving medium-or-higher
+finding is proven: a consumer's F12 finding 23 scored 0 of 3 by reading and was
+removed only because one seat ticketed it. Every removed finding is a bullet in
+the record's `## Refuted (no disposition)` section with its score, its route
+(`one-reading` or `prover`) and the seat's evidence; a true finding there,
+removed by one reading, means `killAlone` is wrong. A lost seat is replaced
+once per finding and never counted, and two lost seats leave the finding
+`unscored`, which the gate refuses — never a lowered bar.
 
 **The Validate stage — the empirical gate, spent only where reading ran out.**
-When a refuter has ticketed a surviving finding as unsettleable by reading, one
-`audit-prover` agent runs the named experiment and returns a verdict backed by a
-pasted command and its actual output. It has `Bash` and `Write`; its containment
+For every escalated finding, every surviving finding a refuter ticketed, and
+every surviving medium-or-higher finding, one `audit-prover` agent runs an
+experiment (the named one, if there is one) and returns a verdict backed by a
+pasted command and its actual output. Its prompt says neither the seat's score
+nor its counter-evidence: execution decides. It has `Bash` and `Write`; its containment
 is `isolation: 'worktree'` — a throwaway git worktree, auto-removed if unchanged
 — rather than tool removal. Be equally honest about that: worktree isolation
 relocates the working directory, it is not a jail, and an absolute path escapes
@@ -1440,8 +1463,8 @@ survived because nobody could check it is reported separately — a subset of
 `confirmed`, plus an optional `unverified:` key in the record and a
 `status: UNVERIFIED` line in its block. Triage it as **bucket 2**, a follow-up
 item that writes the missing experiment, not as a bucket-1 bug. Never let it be
-counted as "confirmed by adversarial review": that claims three adversaries
-failed to refute it when in fact three adversaries never looked. A large
+counted as "confirmed by adversarial review": that claims an adversary failed
+to refute it when in fact no adversary ever looked. A large
 `unverified` count is itself the finding — it means the audit's reading tier is
 out of its depth on that surface. The block says which of two things happened:
 the sandboxed run *could not settle it either* (answered, a coverage gap) or
@@ -1633,12 +1656,14 @@ Hard-won rules for the required check, WHERE ONE IS AVAILABLE (research memo,
 
 **UI audit (UI-heavy milestones).** When a completed milestone carries
 product-visible UI, run a **UI audit** at the boundary alongside the code audit,
-per the ui-design skill. It mirrors this workflow's finder→refute shape but with
+per the ui-design skill. It borrows this workflow's finder→refute shape but with
 UI lenses (visual distinctiveness, hierarchy/density, interaction & state
 coverage, design-system consistency, a11y): **independent, anonymized critics**
 (an ensemble, never a consensus-seeking debate), **comparative/pairwise** judging
 against the committed internal exemplar first and Mobbin references second
-(when available), and **independent refutation, majority-survives**. Confirmed
+(when available), and **independent refutation, majority-survives** (the UI
+axis keeps its own majority of critics; the code workflow above moved to one
+seat plus the prover in 0.52.0). Confirmed
 findings triage into the same three buckets and auto-fold into the next
 `/sweap:milestone` run — aesthetic findings as ratchet/roadmap items, a11y findings with
 gate weight.

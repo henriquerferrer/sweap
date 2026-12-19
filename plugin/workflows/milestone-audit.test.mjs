@@ -293,9 +293,34 @@ test("strictness lives in the pipeline as named, tunable numbers", () => {
   // and INTERPOLATED so tuning the number cannot leave the prompt quoting a
   // stale price.
   assert.match(SRC, /\$\{TUNING\.refutedAt\}/, "the prompt must interpolate the live cut, not restate it");
-  assert.match(SRC, /\$\{TUNING\.killVotes\}/, "the prompt must interpolate the live kill threshold");
   assert.match(SRC, /\$\{WRONG_CALL_PENALTY\}/, "the prompt must state the payoff numerically");
   assert.match(SRC, /t\/\(1-t\)/, "the payoff must be traceable to the rule it comes from");
+});
+
+// --- the refuter prompt, lifted and rendered --------------------------------
+// The text checked is the text dispatched (and the text the canary scored).
+const promptSrc = SRC.match(/\/\/ REFUTE-PROMPT-START[\s\S]*?\n(const refutePrompt[\s\S]*?)\n\/\/ REFUTE-PROMPT-END/);
+assert.ok(promptSrc, "could not extract the refuter prompt — keep the REFUTE-PROMPT markers around `refutePrompt`");
+
+test("the refuter is told it is the only reader, and nothing about the bands", () => {
+  const NO_WRITES = "\n\n[no-writes]";
+  const render = (tuning) => new Function("TUNING", "WRONG_CALL_PENALTY", "NO_WRITES", `${promptSrc[1]}; return refutePrompt;`)(
+    tuning, Number((tuning.refutedAt / (1 - tuning.refutedAt)).toFixed(2)), NO_WRITES,
+  )({ file: "src/a.ts:1", severity: "medium", title: "T", claim: "C", evidence: "E" }, "correctness");
+  const text = render({ refutedAt: 0.5, killAlone: 0.9 });
+  assert.match(text, /you are the only reader of this finding/);
+  assert.match(text, /the pipeline, not you, decides what follows/);
+  assert.match(text, /Score above 0\.5 when you judge it more likely than not/);
+  assert.match(text, /costs 1 \(the t\/\(1-t\) rule at t = 0\.5\)/);
+  assert.match(text, /\[no-writes\]$/, "NO_WRITES closes the prompt");
+  // A seat told that a middle score goes to an experiment has a free deferral
+  // region on its scoring axis: that is the 63% -> 2.7% mechanism.
+  assert.doesNotMatch(text, /0\.9\b/, "the kill-alone cut must not be disclosed to the seat");
+  assert.doesNotMatch(text, /independent refuters|2 of the 3|of the \d+ (independent )?refuters/i, "the panel wording is gone with the panel");
+  assert.doesNotMatch(text, /escalat|sends it to an agent that runs an experiment before/i, "the escalation band must not be described to the seat");
+  assert.doesNotMatch(promptSrc[1], /killAlone/, "the prompt must not interpolate the kill-alone cut");
+  // The cut is live, not restated.
+  assert.match(render({ refutedAt: 0.6, killAlone: 0.9 }), /Score above 0\.6 when/);
 });
 
 // --- the vote arithmetic, extracted and actually executed --------------------
@@ -310,84 +335,101 @@ assert.ok(tallySrc, "could not extract the TALLY block — keep the markers arou
 const { tally, TUNING } = new Function(`${tallySrc[1]}; return { tally, TUNING };`)();
 
 test("the shipped tuning is the documented one", () => {
-  // The kill threshold is deliberately NOT retuned by the scalar change: the
-  // literature says the optimal threshold needs a calibration set with
-  // ground-truth labels, and picking one without it just re-rolls the dice that
-  // produced 63% and 2.7%. This assertion is here to be edited BY that work.
-  assert.equal(TUNING.killVotes, 2, "the kill threshold moved without a calibration set");
+  // One seat, calibrated by the 2026-12-15 canary (24 seeded findings, three
+  // seats each, 231 production seat scores): seats 2 and 3 were replicas of
+  // seat 1. This assertion is here to be edited only by a new calibration.
+  assert.equal(TUNING.seats, 1, "the seat count moved without a calibration set");
+  // An empirical bet, not a guarantee: no true finding has scored above 0.30.
+  assert.equal(TUNING.killAlone, 0.9, "the kill-alone cut moved without a calibration set");
   // 0.5 is the neutral cut — the only value that asserts nothing about the
   // relative cost of a wrong kill versus a wrong pass.
   assert.equal(TUNING.refutedAt, 0.5);
   assert.equal(TUNING.proofTickets, 1);
+  assert.ok(TUNING.refutedAt < TUNING.killAlone && TUNING.killAlone < 1, "the cuts must be ordered: escalate above refutedAt, remove alone above killAlone");
   // Enumerated, so a tunable added without the comment that justifies it fails
-  // here rather than shipping as an unexplained number.
-  assert.deepEqual(Object.keys(TUNING).sort(), ["effort", "killVotes", "proofTickets", "refutedAt"], "a new tunable must be named here and stamped into the record (see the effort test)");
+  // here rather than shipping as an unexplained number. killVotes and the
+  // doubt band are gone with the panel: seats are not votes any more.
+  assert.deepEqual(Object.keys(TUNING).sort(), ["effort", "killAlone", "proofTickets", "refutedAt", "seats"], "a new tunable must be named here and stamped into the record (see the effort test)");
 });
 
 // A refuter's answer: evidence fields plus a score, and optionally a ticket.
-const vote = (confidence, experiment) => ({
+const vote = (confidence, experiment, evidence = "src/x.ts:14 guards it") => ({
   read: "src/x.ts:1-20",
-  evidence: "src/x.ts:14 guards it",
+  evidence,
   falsifier: "a caller that skips the guard",
   confidence,
   ...(experiment ? { experiment } : {}),
 });
-const REF = vote(0.9), STANDS = vote(0.1);
+const STANDS = vote(0.1);
 const TICKET = vote(0.2, "pnpm test foo");
+const one = (score, severity = "low", experiment) => tally([vote(score, experiment)], TUNING, severity);
 
-test("tally: two refutations kill; one does not", () => {
-  assert.equal(tally([REF, REF, STANDS]).confirmed, false);
-  assert.equal(tally([REF, STANDS, STANDS]).confirmed, true);
+test("tally: the routing boundary table", () => {
+  // [score, severity, ticket?] -> route, confirmed, needsProof
+  const rows = [
+    [0.5, "low", null, "kept", true, false, "exactly on refutedAt is not a refutation (strictly greater)"],
+    [0.51, "low", null, "escalated", true, true, "just above refutedAt goes to the prover, never killed by reading"],
+    [0.9, "low", null, "escalated", true, true, "exactly on killAlone still goes to the prover (strictly greater)"],
+    [0.9, "medium", null, "escalated", true, true, "a medium at 0.9 too"],
+    [0.91, "low", null, "killed", false, false, "above killAlone, not severe: removed by one reading"],
+    [0.91, "medium", null, "killed", false, false, "medium is not severe: removed by one reading"],
+    [0.95, "high", null, "escalated", true, true, "a high is never removed by reading alone"],
+    [0.95, "critical", null, "escalated", true, true, "nor a critical"],
+    [0.2, "medium", null, "kept", true, true, "a surviving medium is proven without a ticket (F12 finding 23)"],
+    [0.2, "high", null, "kept", true, true, "so is a surviving high"],
+    [0.2, "low", null, "kept", true, false, "a surviving low with no ticket is kept and not proven"],
+    [0.1, "low", "pnpm test foo", "kept", true, true, "a ticket on a survivor routes it to the prover"],
+    [0.95, "low", "pnpm test foo", "killed", false, false, "a killed finding is not worth a sandbox, ticket or not"],
+  ];
+  for (const [s, sev, ticket, route, confirmed, needsProof, why] of rows) {
+    const t = one(s, sev, ticket);
+    assert.equal(t.route, route, `${s} ${sev}${ticket ? " +ticket" : ""}: route — ${why}`);
+    assert.equal(t.confirmed, confirmed, `${s} ${sev}: confirmed — ${why}`);
+    assert.equal(t.needsProof, needsProof, `${s} ${sev}${ticket ? " +ticket" : ""}: needsProof — ${why}`);
+    assert.equal(t.score, s);
+    assert.equal(t.scored, 1);
+    assert.equal(t.refutedVotes, s > 0.5 ? 1 : 0, "refuted_votes keeps its n/scored shape, now n/1");
+  }
+  assert.equal(one(0.1, "low", "pnpm test foo").experiment, "pnpm test foo", "the named experiment must reach the prover");
 });
 
-test("tally: the cut is strictly greater than the threshold", () => {
-  // "Answer only if you are > t confident" — a score sitting exactly on the cut
-  // is not a refutation, in either the prompt's telling or the arithmetic's.
-  const ON_THE_CUT = vote(TUNING.refutedAt);
-  assert.equal(tally([ON_THE_CUT, ON_THE_CUT, ON_THE_CUT]).refutedVotes, 0);
-  const JUST_OVER = vote(TUNING.refutedAt + 0.01);
-  assert.equal(tally([JUST_OVER, JUST_OVER, STANDS]).confirmed, false);
+test("tally: a lost seat is replaced, and the first usable score decides — never an average", () => {
+  const replaced = tally([null, vote(0.1)], TUNING, "low");
+  assert.equal(replaced.scored, 1, "the replacement's score counts");
+  assert.equal(replaced.score, 0.1);
+  assert.equal(replaced.route, "kept");
+  const killedByReplacement = tally([{ read: "x", evidence: "y", falsifier: "z" }, vote(0.95)], TUNING, "low");
+  assert.equal(killedByReplacement.route, "killed", "a scoreless first answer is a lost seat, and the replacement decides");
+  // The replacement never runs when seat 1 scored, but the arithmetic must not
+  // blend two numbers if it is ever handed two.
+  assert.equal(tally([vote(0.1), vote(0.95)], TUNING, "low").score, 0.1);
+  assert.equal(tally([vote(0.1), vote(0.95)], TUNING, "low").route, "kept");
 });
 
-test("tally: a lost or unscored vote never counts as a refutation and never lowers the bar", () => {
-  // The bug this guards: renormalising to "a majority of votes cast" would make
-  // one refuter a majority once two are lost, handing a single voter a veto
-  // exactly when the panel knows least.
-  assert.equal(tally([REF, null, null]).confirmed, true, "1 refutation must not kill, however many were lost");
-  assert.equal(tally([REF, { read: "x", evidence: "y", falsifier: "z" }, {}]).confirmed, true, "a scoreless answer is a lost vote, not a refutation");
-  assert.equal(tally([REF, vote("high"), vote(NaN)]).confirmed, true, "a non-numeric score is a lost vote");
-});
-
-test("tally: the ticket suspends a surviving finding, and never resolves one", () => {
-  assert.equal(tally([TICKET, STANDS, STANDS]).needsProof, true, "one ticket routes to the empirical gate");
-  assert.equal(tally([TICKET, STANDS, STANDS]).experiment, "pnpm test foo", "the named experiment must reach the prover");
-  assert.equal(tally([TICKET, STANDS, STANDS]).confirmed, true, "a ticket must not kill a finding");
-  assert.equal(tally([STANDS, STANDS, STANDS]).needsProof, false, "nothing to run when nobody ticketed");
-  assert.equal(tally([REF, REF, TICKET]).needsProof, false, "a killed finding is not worth a sandbox");
+test("tally: every scored finding carries the seat's evidence, killed ones included", () => {
+  const k = tally([vote(0.95, undefined, "src/a.ts:9 already returns early")], TUNING, "low");
+  assert.equal(k.route, "killed");
+  assert.equal(k.refuteEvidence, "src/a.ts:9 already returns early", "a one-reading kill must carry the evidence the record shows for it");
+  assert.equal(one(0.1).refuteEvidence, "src/x.ts:14 guards it");
+  assert.equal(one(0.7).refuteEvidence, "src/x.ts:14 guards it");
+  assert.equal(tally([null, null], TUNING, "low").refuteEvidence, null);
 });
 
 test("tally: a ticket carries no weight on the score", () => {
   // The old shape made abstention a THIRD VERDICT, so filing one was a way of
-  // not scoring — and it was demoted to 'stands' when no experiment was named,
-  // which drained mass into the free option. Now the two axes are independent:
-  // a ticketing refuter still scores, and its score counts exactly as much.
-  const TICKETED_REFUTATION = vote(0.9, "pnpm test foo");
-  const t = tally([TICKETED_REFUTATION, REF, STANDS]);
-  assert.equal(t.confirmed, false, "a refuter that also ticketed still casts a full refutation");
-  assert.equal(t.needsProof, false);
+  // not scoring. Now the two axes are independent: a ticketing refuter still
+  // scores, and its score counts exactly as much.
+  assert.equal(one(0.95, "low", "pnpm test foo").confirmed, false, "a refuter that also ticketed still removes a finding above killAlone");
   // A ticket with no command is simply not a ticket — nothing to demote.
-  assert.equal(tally([vote(0.1, "   "), STANDS, STANDS]).needsProof, false);
+  assert.equal(one(0.1, "low", "   ").needsProof, false);
 });
 
 test("tally: the thresholds are parameters, not constants baked into the arithmetic", () => {
-  // Tier 2 (a labeled calibration set) is what earns a different threshold. Its
-  // edit must be one number, so this asserts the number is actually plumbed.
-  const minorityVeto = { ...TUNING, killVotes: 1 };
-  assert.equal(tally([REF, STANDS, STANDS], minorityVeto).confirmed, false, "killVotes must be honoured");
-  const strict = { ...TUNING, refutedAt: 0.95 };
-  assert.equal(tally([REF, REF, REF], strict).confirmed, true, "refutedAt must be honoured");
-  const patient = { ...TUNING, proofTickets: 2 };
-  assert.equal(tally([TICKET, STANDS, STANDS], patient).needsProof, false, "proofTickets must be honoured");
+  // A new calibration's edit must be one number, so this asserts the numbers
+  // are actually plumbed.
+  assert.equal(tally([vote(0.95)], { ...TUNING, killAlone: 0.99 }, "low").route, "escalated", "killAlone must be honoured");
+  assert.equal(tally([vote(0.6)], { ...TUNING, refutedAt: 0.7 }, "low").route, "kept", "refutedAt must be honoured");
+  assert.equal(tally([TICKET], { ...TUNING, proofTickets: 2 }, "low").needsProof, false, "proofTickets must be honoured");
 });
 
 test("tally: `scored: 0` is the panel not running, and it is a different fact from `needsProof`", () => {
@@ -395,34 +437,75 @@ test("tally: `scored: 0` is the panel not running, and it is a different fact fr
   // `unverified`, and nothing else about them is alike: one is an audit result
   // (reading ran out, a ticket was filed, the sandbox is the next step), the
   // other is an outage wearing the first one's clothes.
-  const deadPanel = tally([null, null, null]);
-  assert.equal(deadPanel.confirmed, true, "a finding no refuter scored SURVIVES the arithmetic — that is exactly the hazard, and why it needs its own count");
-  assert.equal(deadPanel.scored, 0);
-  assert.equal(deadPanel.needsProof, false, "a dead panel files no tickets, so the needsProof half of `unverified` never sees it");
-  const unsettled = tally([TICKET, STANDS, STANDS]);
-  assert.equal(unsettled.scored, 3, "reading-could-not-settle is a FULLY scored finding");
+  for (const sev of ["low", "medium", "critical"]) {
+    const deadPanel = tally([null, null], TUNING, sev);
+    assert.equal(deadPanel.confirmed, true, "a finding no refuter scored SURVIVES the arithmetic — that is exactly the hazard, and why it needs its own count");
+    assert.equal(deadPanel.scored, 0);
+    assert.equal(deadPanel.route, "unscored");
+    assert.equal(deadPanel.needsProof, false, `an unscored ${sev} finding is resumed, not proven: the gate's unscored: check is the alarm`);
+  }
+  const unsettled = tally([TICKET], TUNING, "low");
+  assert.equal(unsettled.scored, 1, "reading-could-not-settle is a FULLY scored finding");
   assert.equal(unsettled.needsProof, true);
 });
 
-test("tally: `scored` counts usable scores, so every shape of dead panel reaches `unscored`", () => {
+test("tally: `scored` counts usable scores, so every shape of dead seat reaches `unscored`", () => {
   // The incident arrived in more than one costume, and `unscored` has to see
-  // all of them: a subagent that returned null (an API error the harness gave
-  // up on), a refuter whose dispatch THREW (`parallel` swallows it to the same
-  // null), and an answer that came back without a usable number. The breaker
-  // that was removed only ever saw the first. This is the count that does not
-  // care which one it was.
-  for (const deadPanel of [
-    [null, null, null],
-    [undefined, null, undefined],
-    [{ read: "x", evidence: "y", falsifier: "z" }, {}, null],
-    [vote("high"), vote(NaN), null],
+  // all of them: a subagent that returned null, a dispatch that THREW (the
+  // seat's catch turns it into the same null), and an answer that came back
+  // without a usable number.
+  for (const dead of [
+    [null, null],
+    [undefined, undefined],
+    [{ read: "x", evidence: "y", falsifier: "z" }, {}],
+    [vote("high"), vote(NaN)],
   ]) {
-    const t = tally(deadPanel);
-    assert.equal(t.scored, 0, `no usable score in ${JSON.stringify(deadPanel)}, so scored must be 0`);
+    const t = tally(dead, TUNING, "low");
+    assert.equal(t.scored, 0, `no usable score in ${JSON.stringify(dead)}, so scored must be 0`);
     assert.equal(t.confirmed, true, "and it still survives — which is precisely why the record has to say so");
   }
-  // One real score is not a dead panel, however thin the evidence around it.
-  assert.equal(tally([STANDS, null, null]).scored, 1, "a single usable score means the panel ran, badly — not that it never ran");
+});
+
+test("Refute dispatches one seat and replaces it once, per finding, only when it is lost", () => {
+  const refute = SRC.slice(SRC.indexOf("(result, lens) =>"), SRC.indexOf("// A LENS THAT DID NOT REPORT"));
+  assert.doesNotMatch(SRC, /REFUTER_SEATS/, "the three-seat panel is back");
+  assert.match(refute, /const first = await seat\(1\)/, "one seat first");
+  assert.match(refute, /Number\.isFinite\(first\?\.confidence\) \? \[first\] : \[first, await seat\(2\)\]/,
+    "a replacement is dispatched only when the first seat gave no usable score");
+  assert.match(refute, /\.catch\(\(\) => null\)/, "a thrown dispatch is a lost seat, caught at the seat");
+  assert.match(refute, /tally\(votes, TUNING, f\.severity\)/, "severity must reach the routing");
+  const resolver = SRC.slice(SRC.indexOf("const agentAs ="), SRC.indexOf("// TALLY-START"));
+  assert.doesNotMatch(resolver, /\.catch\(/, "never catch inside agentAs: an unresolvable agent type must still throw");
+});
+
+// The dispatch, executed: a stub runtime stands in for agent(), and the refute
+// thunk is lifted and run against it. Proves the replacement fires on a lost
+// seat and never on a scored one.
+test("the refute thunk runs a replacement only for a lost seat", async () => {
+  const thunkSrc = SRC.match(/\(result\?\.findings \?\? \[\]\)\.map\(\(f\) => (async \(\) => \{[\s\S]*?\n {6}\})/);
+  assert.ok(thunkSrc, "could not lift the per-finding refute thunk");
+  const run = async (answers) => {
+    const calls = [];
+    const agentAs = async (_role, _prompt, opts) => {
+      calls.push(opts.label);
+      const a = answers.shift();
+      if (a instanceof Error) throw a;
+      return a;
+    };
+    const make = new Function("agentAs", "refutePrompt", "TUNING", "tally", "REFUTATION", "f", "lens", `return ${thunkSrc[1]}`);
+    const out = await make(agentAs, () => "p", TUNING, tally, {}, { title: "t", severity: "low" }, { key: "correctness" })();
+    return { out, calls };
+  };
+  let r = await run([vote(0.1)]);
+  assert.equal(r.calls.length, 1, "a scored seat is never replaced");
+  assert.equal(r.out.score, 0.1);
+  r = await run([null, vote(0.2)]);
+  assert.equal(r.calls.length, 2, "a lost seat is replaced once");
+  assert.equal(r.out.score, 0.2);
+  r = await run([new Error("overloaded"), null]);
+  assert.equal(r.calls.length, 2, "a thrown seat is a lost seat");
+  assert.equal(r.out.scored, 0, "both lost: unscored, as before");
+  assert.equal(r.out.lens, "correctness");
 });
 
 test("a range end that is not an immutable commit id is refused before the panel is paid for", () => {
@@ -561,4 +644,308 @@ test("a milestone passed with its own quotes is the id inside them", () => {
   assert.equal(unquoteMilestone('"F14'), '"F14', "an unbalanced quote is left for the guard to refuse");
   assert.equal(normalizeMilestoneId('"F14"'), normalizeMilestoneId("Milestone F14"));
   assert.match(SRC, /const requestedMilestone = unquoteMilestone\(/, "the requested id is unquoted before the Scope prompt sees it");
+});
+
+// --- escalation: the prover decides, and only its refutation removes ---------
+test("an escalated finding is removed only by an execution-backed refutation", () => {
+  const esc = () => [0, 1, 2, 3].map((i) => ({ title: `e${i}`, confirmed: true, needsProof: true, scored: 1, score: 0.7, route: "escalated" }));
+  const pending = esc();
+  applyProofs(pending, structuredClone([
+    { verdict: "refuted", evidence: "$ node x\nguard fires" },
+    { verdict: "confirmed", evidence: "$ node y\nreproduced" },
+    { verdict: "unverifiable", evidence: "needs Postgres" },
+    null,
+  ]));
+  assert.equal(pending[0].confirmed, false, "refuted by the prover: removed");
+  assert.equal(pending[1].confirmed, true, "confirmed by the prover: kept");
+  assert.equal(pending[2].confirmed, true, "the prover could not settle it: KEPT, never removed on one reading below killAlone");
+  assert.equal(pending[2].proven, "unverifiable");
+  assert.equal(pending[3].confirmed, true, "a lost prover never removes");
+  assert.equal(pending[3].proven, "lost");
+  // Same for a severe one at a high score, and for a medium proven by rule.
+  const severe = [{ title: "s", confirmed: true, needsProof: true, scored: 1, score: 0.97, route: "escalated", severity: "critical" }];
+  applyProofs(severe, [{ verdict: "unverifiable", evidence: "no creds" }]);
+  assert.equal(severe[0].confirmed, true);
+});
+
+test("a kept finding sent to the prover (ticket or severity) is never removed by a lost or unsettled run", () => {
+  // The guarantee that matters most: reading kept it, so only an
+  // execution-backed `refuted` may remove it. A lost prover is an outage.
+  const kept = () => [
+    { title: "ticketed", confirmed: true, needsProof: true, scored: 1, score: 0.1, route: "kept", experiment: "pnpm test x", severity: "low" },
+    { title: "medium", confirmed: true, needsProof: true, scored: 1, score: 0.2, route: "kept", experiment: null, severity: "medium" },
+    { title: "high", confirmed: true, needsProof: true, scored: 1, score: 0.3, route: "kept", experiment: null, severity: "high" },
+  ];
+  for (const verdict of [null, { verdict: "unverifiable", evidence: "no db" }, { verdict: "confirmed", evidence: "$ x\nok" }]) {
+    const pending = kept();
+    applyProofs(pending, structuredClone(pending.map(() => verdict)));
+    for (const f of pending) {
+      assert.equal(f.confirmed, true, `${f.title} with ${verdict ? verdict.verdict : "a lost prover"} must stay confirmed`);
+      assert.equal(f.proven, verdict ? verdict.verdict : "lost");
+    }
+  }
+  const pending = kept();
+  applyProofs(pending, pending.map(() => ({ verdict: "refuted", evidence: "$ x\nguard" })));
+  assert.ok(pending.every((f) => f.confirmed === false), "only a run's refutation removes a kept finding");
+});
+
+test("tally: a severity the pipeline does not recognise is treated as severe", () => {
+  // Never removed by one reading, and always proven: an odd label must not be
+  // the cheap way to be killed.
+  for (const sev of ["High", "CRITICAL", " high ", "blocker", "", undefined, null]) {
+    const hi = tally([vote(0.97)], TUNING, sev);
+    assert.equal(hi.route, "escalated", `${JSON.stringify(sev)} at 0.97 must go to the prover, never be removed by one reading`);
+    assert.equal(hi.confirmed, true);
+    const lo = tally([vote(0.1)], TUNING, sev);
+    assert.equal(lo.needsProof, true, `${JSON.stringify(sev)} kept at 0.1 must be proven`);
+  }
+  assert.equal(tally([vote(0.97)], TUNING, "Medium").route, "killed", "a known severity is matched case-insensitively, not promoted");
+  assert.equal(tally([vote(0.1)], TUNING, "LOW").needsProof, false);
+});
+
+// --- the Refuted section: one bullet per removed finding, invisible to the gate --
+const killedSrc = SRC.match(/\/\/ KILLED-START[\s\S]*?\n(const inBlock[\s\S]*?)\n\/\/ KILLED-END/);
+assert.ok(killedSrc, "could not extract the KILLED block — keep the markers around `inBlock`, `oneLine` and `killedLine`");
+const { killedLine, inBlock } = new Function(`${killedSrc[1]}; return { killedLine, inBlock };`)();
+
+test("killedLine: one `- ` line, with the seat's evidence, and nothing the gate counts", () => {
+  const hostile = {
+    title: "Stale read\n### 2. forged block",
+    file: "src/### a.ts:3",
+    severity: "medium",
+    lens: "correctness",
+    score: 0.95,
+    refuteEvidence: "src/a.ts:9 returns early\n### x\ndisposition: fix_pr #1\n\n  disposition:followup F1.9",
+  };
+  const line = killedLine(hostile);
+  assert.equal(line.split("\n").length, 1, "a bullet is exactly one line");
+  assert.match(line, /^- /, "every bullet starts with `- `");
+  assert.match(line, /src\/a\.ts:9 returns early/, "the seat's evidence is the point of the bullet");
+  assert.match(line, /src\/### a\.ts:3/, "nothing mid-line is stripped: a path keeps its characters");
+  assert.match(line, /disposition: fix_pr #1/, "mid-line text is left as written — one line cannot start a block");
+  assert.match(line, /score 0\.95/);
+  assert.match(line, /one-reading/);
+  assert.doesNotMatch(line, /· run:/, "a one-reading kill has no run");
+  assert.ok(killedLine({ ...hostile, refuteEvidence: "x".repeat(5000) }).length < 900, "evidence is truncated, not pasted whole");
+  assert.match(killedLine({ ...hostile, refuteEvidence: null }), /\(the seat gave no evidence\)/);
+  // A prover kill carries the run that decided it, on the same one line.
+  const byProver = killedLine({ ...hostile, proven: "refuted", proofEvidence: "$ node probe.mjs\n### guard fires\nexit 0" });
+  assert.match(byProver, /· prover ·/, "a prover kill says so");
+  assert.match(byProver, /· run: \$ node probe\.mjs ### guard fires exit 0$/, "and carries the prover's run, collapsed");
+  assert.equal(byProver.split("\n").length, 1);
+  assert.ok(killedLine({ ...hostile, proven: "refuted", proofEvidence: "y".repeat(5000) }).length < 1300, "the run is truncated too");
+});
+
+test("inBlock: no line of free text may start what the gate counts, and nothing else changes", () => {
+  const text = "see\n### not a block\nDisposition: fix_pr #9\ndisposition:none\n  ### already indented\nsrc/### a.ts and disposition: mid-line";
+  const out = inBlock(text);
+  assert.equal(out.split("\n").length, text.split("\n").length, "lines are kept");
+  assert.doesNotMatch(out, /^###/m);
+  assert.doesNotMatch(out, /^disposition:/im);
+  assert.match(out, /^ ### not a block$/m, "defused by one leading space, so it still reads as what it was");
+  assert.match(out, /src\/### a\.ts and disposition: mid-line/, "mid-line text untouched");
+  assert.equal(inBlock(null), "");
+});
+
+test("the record carries the score per block and the removed findings after the blocks", () => {
+  assert.match(SRC, /`refute_seats: \$\{TUNING\.seats\}`/, "refute_seats is stamped from TUNING, not hard-coded");
+  assert.doesNotMatch(SRC, /refute_seats: 1/, "refute_seats must not be a literal");
+  assert.match(SRC, /`refute_score: \$\{f\.score \?\? 'none'\}`/);
+  assert.match(SRC, /\.\.\.\(f\.route === 'escalated' \? \['route: escalated'\] : \[\]\)/);
+  assert.match(SRC, /`refuted: \$\{killed\}`/, "`refuted:` stays the count; the list is killedFindings");
+  assert.match(SRC, /const killedFindings = all\.filter\(\(f\) => !f\.confirmed\)/);
+  assert.match(SRC, /'## Refuted \(no disposition\)', '', \.\.\.killedFindings\.map\(killedLine\)/);
+  assert.doesNotMatch(SRC, /refute_bands|doubtAbove|killVotes/, "the dropped tunables must not linger");
+});
+
+// --- the whole script, run against a stub runtime ------------------------------
+// The extracted blocks above are pure; this is the wiring between them. A stub
+// agent() answers each stage by label, parallel() and pipeline() clone what
+// crosses them (as the runtime does), and the record that falls out is read.
+const runWorkflow = async ({ findings, seats, proofs, range }) => {
+  const SHA = (c) => c.repeat(40);
+  const provePrompts = {};
+  const answer = async (prompt, opts) => {
+    const l = opts.label;
+    if (l === "scope") return { milestone: "F1", range: range ?? `${SHA("a")}..${SHA("b")}`, summary: "s" };
+    if (l === "lens-config") return { mode: "default", lenses: [] };
+    if (l === "find:correctness") return { findings };
+    if (l.startsWith("find:")) return { findings: [] };
+    const title = findings.find((f) => l.endsWith(f.title.slice(0, 30)))?.title;
+    if (l.startsWith("refute")) {
+      const q = seats[title];
+      const a = q.shift();
+      if (a instanceof Error) throw a;
+      return a;
+    }
+    if (l.startsWith("prove:")) { provePrompts[title] = prompt; return proofs[title] ?? null; }
+    throw new Error(`unexpected dispatch ${l}`);
+  };
+  const settle = async (p) => { try { return structuredClone(await p); } catch { return null; } };
+  const parallel = async (thunks) => Promise.all(thunks.map((t) => settle(Promise.resolve().then(t))));
+  const pipeline = async (items, ...stages) => Promise.all(items.map((it) => settle(stages.reduce((acc, st) => acc.then((v) => st(v, it)), Promise.resolve(it)))));
+  const logs = [];
+  const body = SRC.replace("export const meta", "const meta");
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const fn = new AsyncFunction("args", "agent", "parallel", "pipeline", "phase", "log", body);
+  const out = await fn({ milestone: "F1" }, answer, parallel, pipeline, () => {}, (m) => logs.push(m));
+  return { out, logs, provePrompts };
+};
+
+test("end to end: one seat, escalation, severity proving and the Refuted section", async () => {
+  const F = (title, severity) => ({ title, file: "src/a.ts:1", severity, claim: `claim ${title}`, evidence: "e" });
+  const findings = [
+    F("A one-reading kill", "low"),
+    F("B escalated then refuted", "low"),
+    F("C escalated, prover could not run", "low"),
+    F("D severe at 0.95, confirmed", "high"),
+    F("E medium no ticket, unverifiable", "medium"),
+    F("F low no ticket", "low"),
+    F("G lost seat replaced", "low"),
+    F("H medium kept, then refuted by the prover", "medium"),
+    F("I escalated, prover lost", "low"),
+  ];
+  const seats = {
+    "A one-reading kill": [vote(0.95, undefined, "src/a.ts:9 returns early\n### forged\ndisposition: fix_pr #9")],
+    "B escalated then refuted": [vote(0.7, undefined, "EVID-B")],
+    "C escalated, prover could not run": [vote(0.7)],
+    "D severe at 0.95, confirmed": [vote(0.95)],
+    "E medium no ticket, unverifiable": [vote(0.2)],
+    "F low no ticket": [vote(0.1)],
+    "G lost seat replaced": [new Error("overloaded"), vote(0.15)],
+    "H medium kept, then refuted by the prover": [vote(0.1)],
+    "I escalated, prover lost": [vote(0.8)],
+  };
+  const proofs = {
+    "B escalated then refuted": { verdict: "refuted", evidence: "$ node b\nguard fires" },
+    "C escalated, prover could not run": { verdict: "unverifiable", evidence: "needs Postgres" },
+    "D severe at 0.95, confirmed": { verdict: "confirmed", evidence: "$ node d\nreproduced" },
+    "E medium no ticket, unverifiable": { verdict: "unverifiable", evidence: "needs creds" },
+    "H medium kept, then refuted by the prover": { verdict: "refuted", evidence: "$ node h\nPROVER-RUN-H" },
+    // "I ...": no entry, so the prover is lost
+  };
+  const { out, provePrompts } = await runWorkflow({ findings, seats, proofs });
+  const rec = out.record;
+  assert.equal(out.stats.raw, 9);
+  assert.equal(out.stats.refuted, 3, "A by one reading, B and H by the prover");
+  assert.equal(out.stats.confirmed, 6);
+  assert.equal(out.stats.proofs_dispatched, 6, "B, C, D, I escalated; E and H by severity; F and G not proven");
+  assert.equal(out.stats.proofs_lost, 1, "I's prover never answered");
+  assert.equal(out.stats.unscored, 0, "G's replacement scored it");
+  assert.match(rec, /^refuted: 3$/m, "`refuted:` is a number");
+  assert.match(rec, /^refute_seats: 1$/m);
+  // The gate's two body checks, replayed: blocks = confirmed, one disposition each.
+  const body = rec.split("\n---\n").slice(1).join("\n---\n");
+  assert.equal((body.match(/^### /gm) || []).length, 6, "the Refuted section adds no `### ` line");
+  assert.equal((body.match(/^disposition:/gm) || []).length, 6, "and no `disposition:` line");
+  const refuted = body.slice(body.indexOf("## Refuted (no disposition)"));
+  const bullets = refuted.split("\n").filter((l) => l.startsWith("- "));
+  assert.equal(bullets.length, 3, "one bullet per removed finding");
+  assert.match(bullets.find((b) => b.includes("A one-reading kill")), /score 0\.95 · one-reading .*src\/a\.ts:9 returns early/);
+  assert.match(bullets.find((b) => b.includes("B escalated")), /score 0\.7 · prover .*EVID-B/);
+  // H was KEPT by reading (0.1) and removed by its run: the route is the
+  // prover's, whatever route reading gave it.
+  assert.match(bullets.find((b) => b.includes("H medium kept")), /score 0\.1 · prover .*· run: \$ node h PROVER-RUN-H$/);
+  assert.deepEqual(out.killedFindings.map((k) => [k.title[0], k.route]).sort(), [["A", "one-reading"], ["B", "prover"], ["H", "prover"]]);
+  assert.ok(out.killedFindings.every((k) => k.evidence), "the returned list carries the evidence too");
+  // Escalated survivor the prover could not settle: its own status, no phantom experiment.
+  const block = (t) => body.slice(body.indexOf(t), body.indexOf("\n### ", body.indexOf(t)) + 1 || undefined);
+  const c = block("C escalated");
+  assert.match(c, /^route: escalated$/m);
+  assert.match(c, /^refute_score: 0\.7$/m);
+  assert.match(c, /status: UNVERIFIED — one reading scored it 0\.7 likely wrong/);
+  assert.doesNotMatch(c, /experiment:|could not settle this by reading|writes the experiment above/);
+  const e = block("E medium");
+  assert.match(e, /status: UNVERIFIED — reading did not dispute it \(score 0\.2\), its severity sends it to a run/);
+  assert.doesNotMatch(e, /experiment:/);
+  const d = block("D severe");
+  assert.match(d, /^route: escalated$/m);
+  assert.match(d, /^proven: confirmed$/m);
+  assert.doesNotMatch(d, /UNVERIFIED/);
+  assert.match(block("F low"), /^proven: none$/m);
+  assert.match(block("G lost"), /^refuted_votes: 0\/1$/m);
+  const i = block("I escalated");
+  assert.match(i, /^proven: lost$/m, "a lost prover keeps an escalated finding");
+  assert.match(i, /status: UNVERIFIED — one reading scored it 0\.8 likely wrong.*the sandboxed run was lost \(resume the workflow before triaging\)/);
+  assert.doesNotMatch(i, /could not settle it/, "lost is not the same fact as could-not-settle");
+  // The Validate prompt is neutral: execution decides, so the prover is told
+  // neither what the seat scored nor what it argued, nor that anyone thought
+  // the finding wrong.
+  assert.deepEqual(Object.keys(provePrompts).sort(), ["B escalated then refuted", "C escalated, prover could not run", "D severe at 0.95, confirmed", "E medium no ticket, unverifiable", "H medium kept, then refuted by the prover", "I escalated, prover lost"]);
+  for (const [title, prompt] of Object.entries(provePrompts)) {
+    assert.match(prompt, /^Reading alone did not settle this audit finding: it needs something RUN\./, `${title}: neutral opening`);
+    const rest = prompt.split(title).join(""); // the fixtures' titles name their scores
+    assert.doesNotMatch(rest, /\b0\.(7|8|95|2|1)\b/, `${title}: the seat's score must not reach the prover`);
+    assert.doesNotMatch(prompt, /EVID-B|src\/x\.ts:14 guards it/, `${title}: the seat's evidence must not reach the prover`);
+    assert.doesNotMatch(prompt, /judged|likely wrong|probably wrong|scored|counter-evidence|doubt/i, `${title}: no framing that a reader thought it wrong`);
+  }
+});
+
+test("the docs state the one-seat rule", () => {
+  const PLAYBOOK = readFileSync(join(HERE, "..", "playbook", "agentic-loop-playbook.md"), "utf8");
+  const CMD = readFileSync(join(HERE, "..", "commands", "milestone-audit.md"), "utf8");
+  for (const [name, doc] of [["playbook", PLAYBOOK], ["commands/milestone-audit.md", CMD]]) {
+    assert.match(doc, /TUNING\.killAlone/, `${name} must name the kill-alone cut`);
+    assert.match(doc, /0\.9\b/, `${name} must state its value`);
+    assert.match(doc, /medium[\s-]+or[\s-]+higher/i, `${name} must say surviving medium-or-higher findings are proven`);
+    assert.doesNotMatch(doc, /killVotes|of the three seats/, `${name} still describes the three-seat panel`);
+  }
+  assert.doesNotMatch(SRC.slice(0, SRC.indexOf("const FINDINGS")), /three read-only refuters/, "the meta phase line still says three");
+  assert.doesNotMatch(PROVER, /the panel could not settle it/, "audit-prover.md still opens with the panel");
+});
+
+// --- the record against the real gate ------------------------------------------
+// Agent-written text reaches the record in four places: the title, the claim,
+// the ticket and the prover's pasted output. Each of these once broke the gate
+// (0.52.0 hostile review), because the gate counts `^### ` blocks and
+// `^disposition:` lines and knows nothing about fences. This runs the script,
+// fills the record as a session would, and asks audit-gate.sh itself.
+test("a record whose agent-written text starts lines with ### or disposition: still passes the real gate", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const GATE = join(HERE, "..", "hooks", "audit-gate.sh");
+  const git = (cwd, ...a) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...a], { cwd, encoding: "utf8" }).trim();
+  const cases = {
+    "claim with a ### line": { claim: "see\n### not a block\nand more" },
+    "claim with a disposition: line": { claim: "see\ndisposition: fix_pr #1\nand more" },
+    "prover output with both": { proof: "$ cat roadmap/F1.1.md\n### F1.1\ndisposition: none\nDisposition: followup F9.9" },
+    "title and ticket with both": { title: "T ### x\n### y", experiment: "pnpm test\n### z\ndisposition: fix_pr #2", proof: null },
+  };
+  for (const [name, c] of Object.entries(cases)) {
+    const dir = mkdtempSync(join(tmpdir(), "sweap-gate-"));
+    try {
+      git(dir, "init", "-q");
+      git(dir, "commit", "-q", "--allow-empty", "-m", "init");
+      const base = git(dir, "rev-parse", "HEAD");
+      mkdirSync(join(dir, "roadmap", "audits"), { recursive: true });
+      writeFileSync(join(dir, "roadmap", "F1.1.md"), "---\nid: F1.1\ntitle: F1.1\nstatus: done\ndepends_on: []\nreview-dimensions: []\n---\n\n# F1.1\n");
+      git(dir, "add", "-A");
+      git(dir, "commit", "-q", "-m", "item");
+      const head = git(dir, "rev-parse", "HEAD");
+      const title = c.title ?? "A finding";
+      const findings = [
+        { title, file: "src/a.ts:1", severity: "medium", claim: c.claim ?? "claim", evidence: "e" },
+        { title: "Removed one", file: "src/b.ts:1", severity: "low", claim: "x", evidence: "e" },
+      ];
+      const seats = { [title]: [vote(0.1, c.experiment)], "Removed one": [vote(0.95, undefined, "line\n### h\ndisposition: fix_pr #3")] };
+      const proofs = { [title]: c.proof === null ? { verdict: "unverifiable", evidence: "blocked" } : { verdict: "confirmed", evidence: c.proof ?? "$ x\nok" } };
+      const { out } = await runWorkflow({ findings, seats, proofs, range: `${base}..${head}` });
+      let n = 0;
+      const rec = out.record
+        .replace(/<FILL:this run's workflow id>/, "wf_test")
+        .replace(/<FILL:shasum[^\n]*>/, "0123abcd")
+        .replace(/^disposition: <FILL[^\n]*>$/gm, () => `disposition: fix_pr #${++n}`);
+      assert.equal(n, 1, `${name}: one block to dispose of`);
+      writeFileSync(join(dir, "roadmap", "audits", "F1.md"), rec);
+      git(dir, "add", "-A");
+      git(dir, "commit", "-q", "-m", "record");
+      let rc = 0, outText = "";
+      try { outText = execFileSync("bash", [GATE, "--check"], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); }
+      catch (e) { rc = e.status; outText = `${e.stdout}${e.stderr}`; }
+      assert.equal(rc, 0, `${name}: the gate refused the record:\n${outText}`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

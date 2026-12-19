@@ -1,5 +1,5 @@
 ---
-description: Adversarial cross-feature audit of a merged milestone (finder → scoring refuters, majority-survives), then triage confirmed findings.
+description: Adversarial cross-feature audit of a merged milestone (finder → one scoring refuter per finding, doubt escalated to a sandboxed run), then triage confirmed findings.
 argument-hint: "[milestone-id] [range] — milestone-id (e.g. F6) is strongly recommended: without it the Workflow can't refuse a wrong-milestone run, it just infers one. range defaults to inferring the merged range from the item files"
 ---
 
@@ -51,8 +51,9 @@ to build its finder lens set — `default` runs the generic default lens set
 baked into the Workflow (correctness, authz/security, data-integrity,
 concurrency/races, test-integrity, api-contract); `default + [x, y]` appends
 project-drafted lenses for `x, y`; an explicit list replaces the defaults
-entirely for that run. The Workflow is finder → three adversarial refuters per
-finding → majority-survives (the refuters score, the pipeline cuts — see below).
+entirely for that run. The Workflow is finder → one adversarial refuter per
+finding → a sandboxed run for whatever reading did not settle (the refuter
+scores, the pipeline cuts — see below).
 It never triages — it returns the confirmed findings, sorted by severity.
 
 Its finders and refuters are **mechanically read-only**: they run as the
@@ -70,23 +71,40 @@ never to the agent holding the tools.
 
 A refuter does **not** return a verdict. It returns the `path:line` spans it
 read, the code bearing on the claim, what would falsify its own answer, and
-`confidence` — its probability, 0 to 1, that the finding is wrong. The pipeline
-cuts: a score strictly above `TUNING.refutedAt` (0.5) is a refutation, and
-`TUNING.killVotes` (2) of the three seats kill a finding. Both numbers live in
-one `TUNING` block in the Workflow. Evidence is required symmetrically — the
-answer that leaves a finding alone cites code on the same terms as the one that
-kills it, and an answer citing none is a schema violation, never a demotion.
-Lost or unscored votes are excluded from the count and never lower the bar.
+`confidence` — its probability, 0 to 1, that the finding is wrong. One seat
+reads each finding, and a lost seat is replaced once. The pipeline cuts on that
+one score: strictly above `TUNING.killAlone` (0.9) removes a low or medium
+finding alone; any other score strictly above `TUNING.refutedAt` (0.5) —
+including a high or critical one above 0.9 — is **escalated** to the prover, and
+only the prover's `refuted` removes it (`confirmed` keeps it; `unverifiable` or a
+lost prover keeps it as UNVERIFIED with the score shown). At or below 0.5 the
+finding is kept, and proven anyway when the seat ticketed it or it is **medium or
+higher**. The numbers live in one `TUNING` block in the Workflow; 0.9 is an
+empirical bet (no true finding has scored above 0.30), not a guarantee. Evidence
+is required symmetrically — the answer that leaves a finding alone cites code on
+the same terms as the one that kills it, and an answer citing none is a schema
+violation, never a demotion. Two lost seats leave the finding `unscored`, which
+the gate refuses; a lost seat never lowers the bar.
+
+**Read the removed findings too.** The record ends with a
+`## Refuted (no disposition)` section: one bullet per removed finding with its
+score, its route (`one-reading` or `prover`) and the seat's evidence. It needs
+no disposition and the gate does not count it. Skim the `one-reading` bullets
+at triage: a true finding among them was removed by one reader, and is worth
+reopening as a follow-up and reporting, because it means `killAlone` is wrong.
+Each surviving block carries `refute_score:`, and `route: escalated` when it
+went to the prover on a doubtful score.
 
 This replaces a three-valued verdict that took the kill rate from 63–73% to
 2.7% in one change, so if you see `refuted`/`stands`/`unverifiable` in a run's
 journal you are on an old plugin build — say so rather than reading the numbers.
 `unverifiable` is now an **out-of-band ticket**: a refuter that cannot settle a
 claim by reading names the exact command in `experiment` *and still scores*. One
-such ticket on a surviving finding routes it to the **Validate** stage, which
-runs that experiment in a throwaway git worktree (`audit-prover`,
-`isolation: 'worktree'`) and returns a verdict backed by a pasted command and
-its actual output.
+such ticket on a surviving finding routes it to the **Validate** stage, as do an
+escalated score and a surviving medium-or-higher severity. That stage runs an
+experiment (the named one, when there is one) in a throwaway git worktree
+(`audit-prover`, `isolation: 'worktree'`) and returns a verdict backed by a
+pasted command and its actual output.
 
 **This changes what you triage.** The Workflow now returns `unverified` — a
 subset of `confirmed` — and the record carries an `unverified:` count plus a
@@ -101,8 +119,9 @@ run **was lost** had its prover die, not fail — resume the Workflow
 answering; a block that says the sandboxed run **could not either** was
 answered and is a real coverage gap. And a block with a `Sandboxed run:`
 section and no `UNVERIFIED` line was settled by execution — that one IS a
-verified defect (or, if the prover refuted it, it is not in the record at all). Do not report them as "confirmed by adversarial review" — that claims
-three adversaries failed to refute what three adversaries never looked at. If
+verified defect (or, if the prover refuted it, it is a `prover` bullet under
+`## Refuted`). Do not report them as "confirmed by adversarial review" — that
+claims an adversary failed to refute what no adversary ever looked at. If
 the `unverified` count is large, say so in the summary: it means the audit's
 reading tier was out of its depth on that surface, which is worth more than any
 single entry in the list.

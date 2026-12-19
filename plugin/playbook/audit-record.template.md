@@ -20,6 +20,7 @@ which is this template already populated.
     refuted: 9
     confirmed: 5
     finders_reporting: 6
+    refute_seats: 1
     workflow_run: wf_...
     journal_sha256: <sha256 of the run's journal.jsonl>
     ---
@@ -34,7 +35,27 @@ which is this template already populated.
     ### 2. <finding title>
     severity: medium
     lens: concurrency
+    refuted_votes: 1/1
+    refute_score: 0.7
+    route: escalated
+    proven: confirmed
     disposition: followup FA.3
+
+    ## Refuted (no disposition)
+
+    - <title> · score 0.95 · one-reading · low · correctness · <file> — <the seat's evidence, one line>
+    - <title> · score 0.62 · prover · low · concurrency · <file> — <the seat's evidence> · run: <the prover's run, one line>
+
+The per-block lines between `lens:` and `disposition:` and the closing
+`## Refuted (no disposition)` section are what the Workflow emits since 0.52.0
+(one refuter seat, `refute_seats: 1`); the gate reads none of them and they
+are optional in a hand-written record. `refute_score:` is the seat's
+probability that the finding is wrong; `route: escalated` marks a finding sent
+to the prover on a score above 0.5. The Refuted section lists every removed
+finding, one `- ` line each: it must contain no line starting `### ` (the gate
+would count a block) and no line starting `disposition:` (the last block would
+have two). The same goes for any free text inside a block, which is why the
+Workflow indents such lines by one space.
 
 ## Multiple audit axes (code + UI)
 

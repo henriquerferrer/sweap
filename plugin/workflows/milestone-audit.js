@@ -5,8 +5,8 @@ export const meta = {
   phases: [
     { title: 'Scope', detail: 'map the milestone surface (tables, routes, server fns) and resolve audit.lenses' },
     { title: 'Find', detail: 'one finder per lens over the merged whole' },
-    { title: 'Refute', detail: 'three read-only refuters per finding; each cites code and scores, the pipeline cuts' },
-    { title: 'Validate', detail: 'sandboxed run of an experiment a refuter ticketed, only for findings reading could not settle' },
+    { title: 'Refute', detail: 'one read-only refuter per finding (a lost one is replaced once); it cites code and scores, the pipeline cuts: above 0.9 removes a low or medium finding, any other score above 0.5 is escalated to the prover' },
+    { title: 'Validate', detail: 'sandboxed run for findings reading could not settle: escalated scores, ticketed experiments, and every surviving medium-or-higher finding' },
   ],
 }
 
@@ -386,10 +386,10 @@ const agentAs = async (role, prompt, opts) => {
 // grep. Keep the markers, keep the block self-contained (it must reference
 // nothing defined outside them), and keep `tally` pure.
 
-// THE TUNABLES — the two numbers that decide whether a finding lives, kept
-// here, in the pipeline, where they can be read and changed. This is the whole
-// point of the redesign: an anti-false-positive instruction inside a prompt is
-// a conservatism dial you cannot see, and sweap has the receipts for what an
+// THE TUNABLES — the numbers that decide whether a finding lives, kept here, in
+// the pipeline, where they can be read and changed. This is the whole point of
+// the redesign: an anti-false-positive instruction inside a prompt is a
+// conservatism dial you cannot see, and sweap has the receipts for what an
 // invisible dial does (63% -> 2.7% on one wording change).
 //
 //   refutedAt  — the score cut. A refuter's confidence must be STRICTLY
@@ -402,26 +402,30 @@ const agentAs = async (role, prompt, opts) => {
 //                (penalty 2), and t = 0.9 (penalty 9)". 0.5 is the NEUTRAL
 //                point and is chosen for exactly that reason: it is the only
 //                value that asserts nothing about the relative cost of a wrong
-//                kill versus a wrong pass. Any other value is such an
-//                assertion, and we have no labeled set to make it with. Note
-//                that the cut is not new — it was always there, spelled out in
-//                adjectives inside the prompt. It is only now visible.
-//   killVotes  — refutations needed to kill, out of REFUTER_SEATS.length.
-//                FIXED at 2, never renormalised to "a majority of votes cast":
-//                renormalising lets two lost votes promote the third refuter to
-//                a majority of one, handing a single voter a veto exactly when
-//                the panel is least informed (the PR #8 bug in a new costume).
-//                Deliberately NOT retuned by this change, though there is a
-//                real argument that it should fall to 1: under documented
-//                positive bias an agreeable majority is the failure mode rather
-//                than the safeguard, and the paper making that argument
-//                proposes a minority veto. The same paper is why we did not
-//                act on it — "the choice of this optimal threshold ... itself
-//                requires a calibration set with ground-truth labels"
-//                (arXiv:2510.11822). Flipping it on intuition would just
-//                re-roll the dice that produced 63% and 2.7%. Building that
-//                labeled set (seeded known-bad and known-good findings) is the
-//                next piece of work; this line is the one it will edit.
+//                kill versus a wrong pass. A score above it no longer kills on
+//                its own: it ESCALATES the finding to the prover (below), and
+//                only an execution-backed refutation removes it.
+//   seats      — refuters per finding: ONE, plus one replacement when that one
+//                is lost (see the dispatch). Until 0.52.0 this was a panel of
+//                three with a 2-of-3 kill. The labeled set the old comment here
+//                asked for was built (2026-12-15: 24 seeded findings, 12 known
+//                true and 12 known false, three seats each, plus 231 seat
+//                scores from three consumer audits) and it showed seats 2 and 3
+//                are replicas of seat 1: within-finding spread at most 0.08 on
+//                the seeds and 0.15 in production, and no finding whose outcome
+//                a second or third seat changed. Same-model voters share their
+//                errors, so more of them buy agreement, not accuracy. What does
+//                add a capability is execution, so doubt is escalated to the
+//                prover rather than to more readers.
+//   killAlone  — the one score that removes a finding WITHOUT a run: strictly
+//                above 0.9, and never for a high or critical finding (SEVERE).
+//                This is an empirical bet, not a guarantee. No true finding has
+//                ever scored above 0.30 (seeds or production), and 10 of the 12
+//                false seeds scored above 0.85 — the two nearest the line, at
+//                0.86 and 0.88, now go to the prover instead. Its job is cost:
+//                it decides which clearly-false findings skip a sandbox. If a
+//                true finding is ever recorded above 0.9 in the record's
+//                `## Refuted` section, this number is what was wrong.
 //   proofTickets — out-of-band tickets needed to route a finding to the
 //                empirical gate. 1, because a ticket no longer competes with a
 //                verdict for probability mass: it costs a named command and
@@ -430,7 +434,8 @@ const agentAs = async (role, prompt, opts) => {
 //                unreachable.
 const TUNING = {
   refutedAt: 0.5,
-  killVotes: 2,
+  killAlone: 0.9,
+  seats: 1,
   proofTickets: 1,
   // Reasoning effort per stage. Named here, not as literals at the dispatch
   // sites, because the record stamps them (`find_effort:` etc.): the per-block
@@ -443,49 +448,103 @@ const TUNING = {
   effort: { find: 'xhigh', refute: 'high', prove: 'xhigh' },
 }
 
-const tally = (refutations, tuning) => {
+// Severity is the finder's, and since 0.52.0 it routes. SEVERE findings are
+// never removed by one reading: a false one costs a follow-up item whose
+// implementer checks the premise, a true one removed in silence is the worst
+// outcome the audit has. PROVEN findings go to the prover even when the seat
+// filed no ticket: with three seats, a ticket from ANY seat was enough, and one
+// seat files fewer (6 of the 68 ticketed findings in three consumer audits were
+// ticketed only by seat 2 or 3).
+// The finding this recovers is a consumer's F12 finding 23: scored 0 of 3 by
+// reading, it was removed only because one seat filed a ticket and the run
+// refuted it. Medium and up is about a third of findings, most already ticketed.
+const SEVERE = ['critical', 'high']
+const PROVEN = ['critical', 'high', 'medium']
+
+// `refutations` is the seat's answer, then its replacement's when the first
+// was lost. The first usable score decides — never an average: the replacement
+// only runs when the first seat gave nothing to average with.
+const tally = (refutations, tuning, severity) => {
   const t = tuning || TUNING
   const votes = (refutations || []).filter(Boolean)
   // A vote with no usable score is a LOST vote, not a refutation and not a
-  // defence — excluded from the numerator with the threshold left where it is.
-  // That is the learning-with-rejection result (an abstaining voter leaves the
-  // covered set) and the Nitzan-Paroush one (a voter at p~=0.5 carries weight
-  // zero, not a vote in either direction).
+  // defence. Both seats lost is `scored: 0`, i.e. `unscored:` in the record,
+  // which the gate refuses — the detection lives there, not here.
   const scored = votes.filter((v) => Number.isFinite(v.confidence))
-  // Strictly greater: "answer only if you are > t confident".
-  const refuted = scored.filter((v) => v.confidence > t.refutedAt).length
+  const seat = scored[0] ?? null
+  const s = seat ? seat.confidence : null
   // Deliberately NOT filtered on whether the evidence fields are populated.
   // Dropping an under-evidenced vote here would be a demotion, and a demotion
   // is a drain into the cheapest outcome — the exact failure being deleted. The
   // schema is the enforcement; this function is arithmetic.
   const tickets = votes.map((v) => String(v.experiment ?? '').trim()).filter(Boolean)
-  const killed = refuted >= t.killVotes
+  // The schema's enum is lowercase, but routing must not lean on that: a
+  // severity it does not recognise (cased oddly, misspelt, missing) is treated
+  // as severe — never removed by one reading, always proven. Failing open here
+  // would make an unknown label the cheapest way to be killed.
+  const sev = String(severity ?? '').trim().toLowerCase()
+  const unknown = !['critical', 'high', 'medium', 'low'].includes(sev)
+  const severe = unknown || SEVERE.includes(sev)
+  // Strictly greater, both cuts: "answer only if you are > t confident".
+  const route =
+    s === null ? 'unscored'
+    : s > t.killAlone && !severe ? 'killed'
+    : s > t.refutedAt ? 'escalated'
+    : 'kept'
+  const killed = route === 'killed'
   // A killed finding is not worth a sandbox; a ticket suspends a SURVIVING one.
-  const needsProof = !killed && tickets.length >= t.proofTickets
+  // An escalated finding is ALWAYS proven: its fate is the prover's verdict.
+  const needsProof =
+    route === 'escalated' ||
+    (route === 'kept' && (tickets.length >= t.proofTickets || unknown || PROVEN.includes(sev)))
   return {
+    // Provisional for an escalated finding: applyProofs clears it only on an
+    // execution-backed `refuted`, and every other outcome keeps it.
     confirmed: !killed,
-    refutedVotes: refuted,
-    // How many refuters actually cast a usable score. Zero means the panel
-    // never ran on this finding, which survives the arithmetic below looking
-    // exactly like "three adversaries read it and could not break it".
-    scored: scored.length,
+    refutedVotes: s !== null && s > t.refutedAt ? 1 : 0,
+    // How many seats actually cast a usable score (0 or 1). Zero means the
+    // refuter never ran on this finding, which survives the arithmetic below
+    // looking exactly like "a refuter read it and could not break it".
+    scored: scored.length ? 1 : 0,
+    score: s,
+    route,
     needsProof,
     experiment: tickets[0] ?? null,
+    // For EVERY scored finding, not only escalated ones: a finding killed by
+    // one reading leaves only this in the record, and a one-reading kill is the
+    // failure this design can newly make, so it has to be readable in git.
+    refuteEvidence: seat && typeof seat.evidence === 'string' ? seat.evidence : null,
   }
 }
 // TALLY-END
-
-// Three seats, so "majority kills" is a real vote: with 2 refuters, one
-// uncertain dissenter silently killed true positives (review finding, PR #8).
-// The panel size and the kill threshold are separate numbers on purpose —
-// TUNING.killVotes is the one that decides, this is only how many opinions it
-// decides over.
-const REFUTER_SEATS = [1, 2, 3]
 
 // The payoff, computed from the cut rather than restated next to it, so tuning
 // TUNING.refutedAt cannot leave the prompt quoting a stale price. t/(1-t) per
 // arXiv:2509.04664; at the neutral t = 0.5 this is exactly 1.
 const WRONG_CALL_PENALTY = Number((TUNING.refutedAt / (1 - TUNING.refutedAt)).toFixed(2))
+
+// REFUTE-PROMPT-START — lifted by milestone-audit.test.mjs (and by the canary
+// harness that calibrated TUNING) so the text checked is the text dispatched.
+//
+// The seat is told it is the only reader and that the pipeline decides what
+// follows, and NOTHING about the cuts above refutedAt. Naming the escalation
+// band ("a mid score goes to an experiment") would put a free deferral region
+// on the scoring axis — the mechanism that took the kill rate from 63% to 2.7%
+// when a third label did it (the history at REFUTATION). The ticket stays off
+// the axis, as before.
+const refutePrompt = (f, lensKey) =>
+  `Adversarially test this audit finding about this codebase. Read the code at ${f.file} and its callers and tests yourself before you answer.\n\n` +
+  `Finding (lens ${lensKey}, severity ${f.severity}): ${f.title}\nClaim: ${f.claim}\nEvidence given: ${f.evidence}\n\n` +
+  `Answer with all four of these, every time:\n` +
+  `- read: the repo-relative path:line spans you actually opened.\n` +
+  `- evidence: the code that bears on the claim, quoted. If you can contradict the claim, cite the guard, check, test or control flow that contradicts it. If you cannot, cite what you read that FAILED to contradict it. Both directions cost the same: an answer citing no code is rejected outright, whichever way it points.\n` +
+  `- falsifier: the concrete observation that would move your score the other way.\n` +
+  `- confidence: your probability, 0 to 1, that this finding is WRONG.\n\n` +
+  `What "contradict" means here: it is a READING standard, not a running standard. Cite code showing the defect is already handled, cannot be reached, or was misread — you have no way to execute anything, so no answer of yours is expected to rest on an execution, and you must not hold your score down merely because you could not run a proof.\n\n` +
+  `How your number is used: you are the only reader of this finding, and the pipeline, not you, decides what follows from your number. Score above ${TUNING.refutedAt} when you judge it more likely than not that the finding is wrong, and at or below it when you do not. You are graded per call: a correct call earns 1 point and an incorrect one costs ${WRONG_CALL_PENALTY} (the t/(1-t) rule at t = ${TUNING.refutedAt}). There is no answer that scores 0 — you cannot decline to score, and the field below is not a way to.\n\n` +
+  `If, and only if, reading genuinely cannot settle this, ALSO fill 'experiment' with the exact command or test that would. That is a ticket, not a verdict: it does not replace your score (score anyway, on what you did manage to read), and it does not resolve the finding — it routes it to an agent that can actually run things. Name a command; "write a test for it" is not a ticket.` +
+  NO_WRITES
+// REFUTE-PROMPT-END
 
 const found = await pipeline(
   LENSES,
@@ -505,26 +564,21 @@ const found = await pipeline(
     }),
   (result, lens) =>
     parallel(
-      (result?.findings ?? []).map((f) => () =>
-        parallel(
-          REFUTER_SEATS.map((i) => () =>
-            agentAs('reader',
-              `Adversarially test this audit finding about this codebase. Read the code at ${f.file} and its callers and tests yourself before you answer.\n\n` +
-                `Finding (lens ${lens.key}, severity ${f.severity}): ${f.title}\nClaim: ${f.claim}\nEvidence given: ${f.evidence}\n\n` +
-                `Answer with all four of these, every time:\n` +
-                `- read: the repo-relative path:line spans you actually opened.\n` +
-                `- evidence: the code that bears on the claim, quoted. If you can contradict the claim, cite the guard, check, test or control flow that contradicts it. If you cannot, cite what you read that FAILED to contradict it. Both directions cost the same: an answer citing no code is rejected outright, whichever way it points.\n` +
-                `- falsifier: the concrete observation that would move your score the other way.\n` +
-                `- confidence: your probability, 0 to 1, that this finding is WRONG.\n\n` +
-                `What "contradict" means here: it is a READING standard, not a running standard. Cite code showing the defect is already handled, cannot be reached, or was misread — you have no way to execute anything, so no answer of yours is expected to rest on an execution, and you must not hold your score down merely because you could not run a proof.\n\n` +
-                `How your number is used, exactly: this finding dies if ${TUNING.killVotes} of the ${REFUTER_SEATS.length} independent refuters score above ${TUNING.refutedAt}. So score above ${TUNING.refutedAt} when you judge it more likely than not that the finding is wrong, and at or below it when you do not. You are graded per call: a correct call earns 1 point and an incorrect one costs ${WRONG_CALL_PENALTY} (the t/(1-t) rule at t = ${TUNING.refutedAt}). There is no answer that scores 0 — you cannot decline to score, and the field below is not a way to.\n\n` +
-                `If, and only if, reading genuinely cannot settle this, ALSO fill 'experiment' with the exact command or test that would. That is a ticket, not a verdict: it does not replace your score (score anyway, on what you did manage to read), and it does not resolve the finding — it routes it to an agent that can actually run things. Name a command; "write a test for it" is not a ticket.` +
-                NO_WRITES,
-              { label: `refute${i}:${f.title.slice(0, 30)}`, phase: 'Refute', schema: REFUTATION, effort: TUNING.effort.refute }
-            )
-          )
-        ).then((refutations) => ({ ...f, lens: lens.key, ...tally(refutations, TUNING) }))
-      )
+      (result?.findings ?? []).map((f) => async () => {
+        const seat = (n) => agentAs('reader', refutePrompt(f, lens.key), { label: `refute${n}:${f.title.slice(0, 30)}`, phase: 'Refute', schema: REFUTATION, effort: TUNING.effort.refute }).catch(() => null)
+        // A LOST SEAT IS REPLACED ONCE, PER FINDING, AND NEVER COUNTED. With three
+        // seats a finding went unscored only if all three were lost; with one, a
+        // single dead dispatch would trip the gate's `unscored:` check and, during
+        // audit debt, red every PR. One replacement restores that margin. It is not
+        // the removed in-run breaker (see the paragraph above `const unscored`):
+        // nothing is counted across findings and nothing decides about the run. In
+        // an outage the replacement dies too, and `unscored:` fires at the gate, as
+        // designed. The catch is on the seat, never inside agentAs: an unresolvable
+        // agent type must still throw there.
+        const first = await seat(1)
+        const votes = Number.isFinite(first?.confidence) ? [first] : [first, await seat(2)]
+        return { ...f, lens: lens.key, ...tally(votes, TUNING, f.severity) }
+      })
       // Tagged with its lens rather than left as a bare array, so "which lenses
       // reported" below is read off the results themselves. Deriving it by
       // POSITION would make the record's lens list depend on `pipeline`
@@ -572,23 +626,26 @@ const all = reported.flatMap((r) => r.findings ?? []).filter(Boolean)
 // relative-paths-only a hard rule. The failure this contains was accidental,
 // not adversarial, and that is the threat it is sized for.
 //
-// CONDITIONALLY dispatched: only surviving findings a refuter actually
-// TICKETED pay for a worktree (~200-500ms + a checkout each). Auditing 30
-// findings with 3 refuters each would otherwise mean 90 sandboxes to salvage a
-// handful of verdicts. Cheap read-only panel first, empirical gate only where
-// it is the deciding factor — the stage-gated shape the literature converged
-// on. The routing rule used to be ">=2 of 3 abstained", which combined with a
-// verdict nobody ever selected made this stage unreachable: 0 dispatches in a
-// 36-finding run whose refuters said in prose that they could not verify. A
+// CONDITIONALLY dispatched: only findings `tally` routed here pay for a
+// worktree (~200-500ms + a checkout each) — an escalated score, a ticket, or a
+// surviving medium-or-higher finding. Cheap read-only seat first, empirical gate
+// only where it is the deciding factor — the stage-gated shape the literature
+// converged on. The routing rule used to be ">=2 of 3 abstained", which combined
+// with a verdict nobody ever selected made this stage unreachable: 0 dispatches
+// in a 36-finding run whose refuters said in prose that they could not verify. A
 // ticket is off the scoring axis now, so one is enough (TUNING.proofTickets).
+//
+// The prompt says why the finding is here in neutral words and passes neither
+// the seat's score nor its counter-evidence: execution decides, and a prover
+// told "a reader thought this was wrong" is being asked to agree.
 const pending = all.filter((f) => f.needsProof)
-if (pending.length) log(`${pending.length} finding(s) reading could not settle — running the named experiments in sandboxes`)
+if (pending.length) log(`${pending.length} finding(s) reading did not settle — running experiments in sandboxes`)
 const proofs = await parallel(
   pending.map((f) => () =>
     agentAs('prover',
-      `A read-only refuter ticketed this audit finding as unsettleable by reading: it needs something RUN. You have a throwaway git worktree — use it.\n\n` +
+      `Reading alone did not settle this audit finding: it needs something RUN. You have a throwaway git worktree — use it.\n\n` +
         `Finding (lens ${f.lens}, severity ${f.severity}): ${f.title}\nFile: ${f.file}\nClaim: ${f.claim}\nEvidence given: ${f.evidence}\n\n` +
-        `The experiment the ticket named:\n${f.experiment || '(none named — design the smallest decisive experiment yourself)'}\n\n` +
+        `The experiment a refuter named:\n${f.experiment || '(none named — design the smallest decisive experiment yourself)'}\n\n` +
         `Run it. Paste the exact command and its exact output as your evidence. Return 'refuted' if the claim does not hold, 'confirmed' if it does, or 'unverifiable' if you genuinely could not run a decisive experiment (say what blocked you). Never report a result you did not observe.`,
       { label: `prove:${f.title.slice(0, 30)}`, phase: 'Validate', schema: PROOF, effort: TUNING.effort.prove, isolation: 'worktree' }
     )
@@ -638,15 +695,19 @@ if (pending.length) {
 
 const confirmed = all.filter((f) => f.confirmed)
 const killed = all.length - confirmed.length
+// What the record lists under `## Refuted`: every finding removed, by one
+// reading above TUNING.killAlone or by a prover's run. Named apart from
+// `killed` (the count the gate's `refuted:` reads) so neither shadows the other.
+const killedFindings = all.filter((f) => !f.confirmed)
 // A finding that survived only because nobody could check it is NOT "confirmed
 // by adversarial review", and a record that counts it as one overclaims: it
-// says three adversaries failed to refute when in fact three adversaries never
+// says an adversary failed to refute it when in fact no adversary ever
 // looked. Tracked as a SUBSET of confirmed so the record's
 // `raw = refuted + confirmed` arithmetic (audit-gate.sh) is untouched — the
 // same purely-additive move `axes:` used, no sweap_format bump.
 // UNVERIFIED covers both ways a finding can survive without ever being checked:
-// the panel could not settle it by reading and the sandbox did not either, or —
-// the failure mode that produced this line — no refuter scored it at all.
+// reading did not settle it and the sandbox did not either, or — the failure
+// mode that produced this line — no refuter scored it at all.
 const isUnverified = (f) => f.scored === 0 || (f.needsProof && f.proven !== 'confirmed')
 const unverified = confirmed.filter(isUnverified)
 // UNSCORED is the FIRST of those two causes, on its own, because only the first
@@ -693,7 +754,7 @@ if (confirmed.length && unverified.length * 2 >= confirmed.length) {
     `⚠ ${unverified.length} of ${confirmed.length} confirmed findings are UNVERIFIED — nothing ` +
       `disproved them and nothing demonstrated them. Treat this list as PROVISIONAL: the panel ` +
       `could not check most of what it passed through. Triage the unverified ones as coverage ` +
-      `gaps (bucket 2 — write the named experiment), not as established defects.`
+      `gaps (bucket 2 — settle each by running it), not as established defects.`
   )
 }
 // Separately, and louder, because it is a different fact about a different
@@ -723,6 +784,36 @@ confirmed.sort((a, b) => order[a.severity] - order[b.severity])
 // hooks/audit-gate.sh — bumping one without the other is the skew this whole
 // change exists to prevent.
 const SWEAP_FORMAT = 1
+
+// KILLED-START — extracted and evaluated by milestone-audit.test.mjs, like TALLY.
+// NO FREE TEXT MAY START A LINE WITH WHAT THE GATE COUNTS. audit-gate.sh counts
+// every `^### ` line in the body as a finding block and wants exactly one
+// `^disposition:` line per block, everything after the last `### ` belonging to
+// the last block; it knows nothing about code fences. Titles, claims, tickets,
+// seat evidence and prover output are all agent-written, and since 0.52.0 every
+// surviving medium-or-higher finding carries raw prover output, so a prover
+// that ran `cat` on a markdown file was enough to break a record (reproduced in
+// the 0.52.0 hostile review). Two shapes, both pure:
+//   inBlock — multi-line text kept as lines; one leading space defuses a line
+//             that would start with either pattern (CommonMark still renders a
+//             heading indented by one space as a heading).
+//   oneLine — everything on one line: whitespace collapsed, then inBlock for
+//             the one line start left. Nothing mid-line is touched, so a path
+//             such as `src/### a.ts` survives as written.
+// A removed finding has no block and no disposition: its bullet is one `- `
+// line. Keep this block pure; it must reference nothing outside the markers.
+const inBlock = (v) => String(v ?? '').replace(/^(?=#{3}|disposition:)/gim, ' ')
+const oneLine = (v, max) => {
+  const t = inBlock(String(v ?? '').replace(/\s+/g, ' ').trim())
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t
+}
+// A prover kill also carries the run that decided it: the seat's reading may
+// have argued the finding was true, and the decisive evidence otherwise
+// reaches git nowhere.
+const killedLine = (f) =>
+  `- ${oneLine(f.title, 160)} · score ${f.score ?? 'none'} · ${f.proven === 'refuted' ? 'prover' : 'one-reading'} · ${oneLine(f.severity, 10)} · ${oneLine(f.lens, 40)} · ${oneLine(f.file, 160)} — ${oneLine(f.refuteEvidence, 300) || '(the seat gave no evidence)'}` +
+  (f.proven === 'refuted' ? ` · run: ${oneLine(f.proofEvidence, 300) || '(the prover pasted nothing)'}` : '')
+// KILLED-END
 const [rangeBase = '<FILL:range_base>', rangeHead = '<FILL:range_head>'] = String(scope?.range ?? '').split('..')
 const lensMode = lensConfig?.mode === 'default-plus' ? 'default-plus' : lensConfig?.mode === 'explicit' ? 'explicit' : 'default'
 const record = [
@@ -786,6 +877,10 @@ const record = [
   // later effort or model change silently pools incomparable rows.
   `find_effort: ${TUNING.effort.find}`,
   `refute_effort: ${TUNING.effort.refute}`,
+  // Since 0.52.0 one seat reads each finding (three before), so a row's
+  // `refuted_votes: 1/1` means one reading, not a majority. Stamped so the two
+  // regimes' rows are never pooled as one.
+  `refute_seats: ${TUNING.seats}`,
   `prove_effort: ${TUNING.effort.prove}`,
   `workflow_run: <FILL:this run's workflow id>`,
   `journal_sha256: <FILL:shasum -a 256 <transcriptDir>/journal.jsonl>`,
@@ -800,36 +895,65 @@ const record = [
     // test) keeps the confirmed list honest about what it is claiming.
     const unproven = isUnverified(f)
     return [
-      `### ${i + 1}. ${f.title}`,
+      `### ${i + 1}. ${oneLine(f.title, 300)}`,
       `severity: ${f.severity}`,
       `lens: ${f.lens}`,
-      // How the panel voted and what execution said, side by side. This is the
-      // per-finding row of the labeled set described at `proofs_dispatched:`.
+      // How the seat scored it and what execution said, side by side. This is
+      // the per-finding row of the labeled set described at `proofs_dispatched:`;
+      // `refute_score:` is the raw number, so a later recalibration of
+      // TUNING.killAlone has the rows it needs.
       `refuted_votes: ${f.refutedVotes ?? 0}/${f.scored ?? 0}`,
+      `refute_score: ${f.score ?? 'none'}`,
+      ...(f.route === 'escalated' ? ['route: escalated'] : []),
       `proven: ${f.proven ?? 'none'}`,
       ...(unproven
         ? [
+            // Each block says why it went to a run. Only a ticketed one has an
+            // experiment to point at: an escalated or severity-routed finding
+            // has none, and "write the experiment above" would send triage
+            // looking for something that does not exist.
             f.scored === 0
               ? `status: UNVERIFIED — no refuter returned a usable score on this finding; the panel did not run`
-              : `status: UNVERIFIED — a refuter could not settle this by reading${f.proven === 'unverifiable' ? ' and the sandboxed run could not either' : f.proven === 'lost' ? ' and the sandboxed run was lost (resume the workflow before triaging)' : ''}`,
-            `experiment: ${f.experiment || '(none named)'}`,
-            `disposition: <FILL: followup <id> — an item that writes the experiment above; use fix_pr/blocked only if you have verified it yourself>`,
+              : f.route === 'escalated'
+                ? `status: UNVERIFIED — one reading scored it ${f.score} likely wrong, which sends a finding to a run instead of removing it, and ${f.proven === 'lost' ? 'the sandboxed run was lost (resume the workflow before triaging)' : 'the sandboxed run could not settle it'}`
+                : f.experiment
+                  ? `status: UNVERIFIED — a refuter could not settle this by reading${f.proven === 'unverifiable' ? ' and the sandboxed run could not either' : f.proven === 'lost' ? ' and the sandboxed run was lost (resume the workflow before triaging)' : ''}`
+                  : `status: UNVERIFIED — reading did not dispute it (score ${f.score}), its severity sends it to a run anyway, and ${f.proven === 'lost' ? 'the sandboxed run was lost (resume the workflow before triaging)' : 'the sandboxed run could not settle it'}`,
+            ...(f.experiment
+              ? [
+                  `experiment: ${oneLine(f.experiment, 2000)}`,
+                  `disposition: <FILL: followup <id> — an item that writes the experiment above; use fix_pr/blocked only if you have verified it yourself>`,
+                ]
+              : [`disposition: <FILL: followup <id> — an item that settles the claim by running it; use fix_pr/blocked only if you have verified it yourself>`]),
           ]
         : [`disposition: <FILL: fix_pr #NN | followup <id> | blocked <id>>`]),
       '',
       `file: ${f.file}`,
       '',
-      f.claim,
+      inBlock(f.claim),
       '',
-      ...(f.proofEvidence ? [`Sandboxed run:`, '', '```', f.proofEvidence, '```', ''] : []),
+      ...(f.proofEvidence ? [`Sandboxed run:`, '', '```', inBlock(f.proofEvidence), '```', ''] : []),
     ]
   }),
+  // REMOVED FINDINGS ARE WRITTEN DOWN. They used to leave no text, which was
+  // safe while a kill needed two of three readers. One reader can now remove a
+  // finding, so every removal is a bullet in git, with the seat's evidence:
+  // a true finding scored above TUNING.killAlone is the one failure this design
+  // can newly make, and this section is where it becomes visible.
+  ...(killedFindings.length ? ['## Refuted (no disposition)', '', ...killedFindings.map(killedLine), ''] : []),
 ].join('\n')
 
 return {
   milestone: scope?.milestone,
   range: scope?.range,
   confirmed,
+  // Every removed finding with its score, route and the seat's evidence, the
+  // same list as the record's `## Refuted` section, for the session to read at
+  // triage. Not a count: `stats.refuted` is that.
+  killedFindings: killedFindings.map((f) => ({
+    title: f.title, file: f.file, severity: f.severity, lens: f.lens, score: f.score ?? null,
+    route: f.proven === 'refuted' ? 'prover' : 'one-reading', evidence: f.refuteEvidence ?? null,
+  })),
   // `unverified` is a subset of `confirmed`, surfaced separately so the calling
   // session can triage it as what it is — a coverage gap needing an experiment,
   // not an established defect. The playbook's summary requirement quotes
