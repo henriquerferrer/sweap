@@ -149,11 +149,17 @@ if [ "$rc" = "0" ]; then
     am="$(basename "$rec" .md)"
     n="$(sed -n 's/^defects: *\([0-9][0-9]*\).*/\1/p' "$primary/$rec" 2>/dev/null | head -1)"
     [ -n "$n" ] || n="$(sed -n 's/^confirmed: *\([0-9][0-9]*\).*/\1/p' "$primary/$rec" 2>/dev/null | head -1)"
+    # The product check runs at every milestone end, after the audit workflow;
+    # say where it stands (ran, live skipped, missing, not finished) and where
+    # its report is. One line from the tool; nothing when node is missing.
+    pc="$(cd "$primary" 2>/dev/null && node "$(dirname "${BASH_SOURCE[0]}")/../tools/sweap-product-check.mjs" status "$am" 2>/dev/null | head -1)"
+    pc="${pc:+ $(printf '%s' "$pc" | sed 's/^product check/Product check/')}."
+    [ "$pc" = "." ] && pc=""
     case "$n" in
-      "") sweap_notify "$primary" "$am is complete" "Built and audited. Follow-ups, if any, are in the roadmap." ;;
-      0)  sweap_notify "$primary" "$am is complete" "Built and audited. No problems found. Nothing to do." ;;
-      1)  sweap_notify "$primary" "$am is complete" "Built and audited. 1 problem confirmed. Its follow-up is in the roadmap." ;;
-      *)  sweap_notify "$primary" "$am is complete" "Built and audited. $n problems confirmed. The follow-ups are in the roadmap." ;;
+      "") sweap_notify "$primary" "$am is complete" "Built and audited. Follow-ups, if any, are in the roadmap.$pc" ;;
+      0)  sweap_notify "$primary" "$am is complete" "Built and audited. No problems found. Nothing to do.$pc" ;;
+      1)  sweap_notify "$primary" "$am is complete" "Built and audited. 1 problem confirmed. Its follow-up is in the roadmap.$pc" ;;
+      *)  sweap_notify "$primary" "$am is complete" "Built and audited. $n problems confirmed. The follow-ups are in the roadmap.$pc" ;;
     esac
   done
   deferred="$(printf '%s\n' "$out" | grep '^DEFERRED:' || true)"

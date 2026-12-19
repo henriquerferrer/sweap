@@ -21,6 +21,7 @@ which is this template already populated.
     confirmed: 5
     finders_reporting: 6
     refute_seats: 1
+    product_check: expected
     workflow_run: wf_...
     journal_sha256: <sha256 of the run's journal.jsonl>
     ---
@@ -56,6 +57,10 @@ finding, one `- ` line each: it must contain no line starting `### ` (the gate
 would count a block) and no line starting `disposition:` (the last block would
 have two). The same goes for any free text inside a block, which is why the
 Workflow indents such lines by one space.
+
+`product_check: expected` (since 0.53.0) says the milestone end that wrote this
+record also launched the product check; the board shows "product check:
+missing" only for records that carry it. The gate does not read it.
 
 ## Multiple audit axes (code + UI)
 

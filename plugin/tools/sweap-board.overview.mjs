@@ -63,7 +63,9 @@ export function readRecords(projectDir, backlogDir) {
     let fm = null;
     try { fm = parseFrontmatter(readFileSync(join(dir, f), "utf8")).fm; } catch { /* listed, unreadable */ }
     const head = fm && /^[0-9a-f]{7,40}$/i.test(fm.range_head || "") ? fm.range_head : null;
-    return { milestone: f.replace(/\.md$/, ""), rangeHead: head };
+    // `product_check: expected` is stamped by the audit workflow since 0.53.0: only
+    // a milestone audited from then on is owed a product check.
+    return { milestone: f.replace(/\.md$/, ""), rangeHead: head, productCheck: (fm && fm.product_check) || null };
   });
 }
 
@@ -111,9 +113,29 @@ export async function gitFacts(git, records, backlogDir, cache = new Map()) {
   };
 }
 
+// The ONE word for a milestone's product check, for the board, the terminal, the
+// notification and `sweap-product-check status`. null = no check on record.
+export function checkWord(c) {
+  if (!c) return "missing";
+  if (!c.finished) return "not finished";
+  if (c.status === "no-surface" || (c.live === "skipped" && c.live_kind === "no-surface")) return "no product surface";
+  if (c.live === "ran" || !c.live) return c.status === "partial" ? "ran, an arm was lost" : "ran";
+  if (c.live === "skipped") return `live skipped${c.live_reason ? ` (${String(c.live_reason).slice(0, 80)})` : ""}`;
+  return `live ${c.live}`;
+}
+export function productCheckOf(c) {
+  const word = checkWord(c);
+  const state = !c ? "missing" : !c.finished ? "unfinished" : word === "no product surface" ? "no-surface" : c.live || "ran";
+  return { state, word, path: c && c.finished ? c.path || null : null };
+}
+
 const OWNER = { attended: "you", blocked: "you, a question to answer", deferred: "parked", todo: "the run" };
 
-export function buildOverview({ items, index = [], records = [], baseline = [], facts = null, audit = null }) {
+// `checks`: the newest product check per milestone (sweap-product-check.mjs
+// readChecks). A milestone with an audit record and no check is "missing": the
+// check runs unattended at every milestone end, so its absence is a fact to see,
+// never a gate.
+export function buildOverview({ items, index = [], records = [], baseline = [], facts = null, audit = null, checks = null }) {
   const readable = items.filter((i) => !i.malformed);
   const byId = new Map(readable.map((i) => [i.id, i]));
   // Files that exist and cannot be read. Their status is not known, so nothing
@@ -178,6 +200,8 @@ export function buildOverview({ items, index = [], records = [], baseline = [], 
       done: done.length, total: own.length + unreadable, unreadable,
       followupsOpen: open, followupsParked: followups.filter((i) => i.status === "deferred").length,
       audit: { state, date: at ? at.date : null, since },
+      // Shown when a check exists; "missing" only when the record expects one.
+      check: checks && record && (checks.get(id) || record.productCheck === "expected") ? productCheckOf(checks.get(id)) : null,
       unaudited: !record && state !== "before-records" ? done.filter((i) => !i.handoff).length : 0,
       // Nothing left to do or look at, as far as was read. Anything unknown keeps
       // the milestone in view.
@@ -198,6 +222,9 @@ export function buildOverview({ items, index = [], records = [], baseline = [], 
   }
   const launchRow = launch && !launch.done ? out.find((r) => r.id === launch.milestone) : null;
   if (launchRow && launchRow.unaudited > 0) warnings.push(`${launch.id} is part of ${launchRow.name}, so an audit that waits for ${launchRow.name} to finish comes after it. Run /sweap:milestone-audit ${launchRow.id} before it.`);
+  const noCheck = out.filter((r) => r.check && r.check.state === "missing");
+  if (noCheck.length) warnings.push(`${noCheck.map((r) => r.name).join(", ")}: audited, but no product check ran. The next milestone end runs one, or /sweap:product-check now.`);
+  for (const r of out) if (r.check && /^live (skipped|degraded)/.test(r.check.word)) warnings.push(`${r.name}: the product check's ${r.check.word}, so data-safety problems only a live run finds were not looked for.`);
   for (const r of out) if (r.audit.since > 0) warnings.push(`${r.name}: ${r.audit.since} item${r.audit.since === 1 ? "" : "s"} finished or renamed since its audit.`);
   if (launch && !launch.done && launch.missing.length) warnings.push(`${launch.id} or a step before it depends on ${launch.missing.join(", ")}, which no item file matches, so the count above may be short.`);
   if (unplaced.length) warnings.push(`${unplaced.length} item file${unplaced.length === 1 ? "" : "s"} could not be read or placed: ${unplaced.slice(0, 5).join(", ")}${unplaced.length > 5 ? ", ..." : ""}.`);
@@ -284,7 +311,7 @@ export function overviewText(o, project = "") {
   if (open.length) {
     const w = Math.max(...open.map((r) => r.name.length + r.id.length + 3));
     L.push("", "Milestones:");
-    for (const r of open) L.push(`  ${`${r.name} (${r.id})`.padEnd(w)}  merged ${mergedWords(r).padEnd(8)}  follow-ups: ${followupWords(r).padEnd(18)} audit: ${auditWords(r)}`);
+    for (const r of open) L.push(`  ${`${r.name} (${r.id})`.padEnd(w)}  merged ${mergedWords(r).padEnd(8)}  follow-ups: ${followupWords(r).padEnd(18)} audit: ${auditWords(r)}${r.check ? `  product check: ${r.check.word}` : ""}`);
   }
   if (shut.length) L.push("", `Nothing open in: ${shut.map((r) => r.name).join(", ")}.`);
   L.push("", `${asOfWords(o)} ${checkWords(o)}`);

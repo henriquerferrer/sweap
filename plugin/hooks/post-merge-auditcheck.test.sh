@@ -206,6 +206,15 @@ run_hook "$R" "gh pr merge 140 --squash"
 check "merge that adds a valid record => quiet for the session" 0
 check_note "complete: the title says the milestone is complete" "title \"t4e: F9 is complete\""
 check_note "complete, zero findings: built and audited, nothing needed" "Built and audited. No problems found. Nothing to do."
+check_note "complete, no product check: the body says it is missing" "Product check: missing."
+# With a finished check in the state directory, the body names its status and report.
+export SWEAP_STATE_DIR="$WORK/state"
+mkdir -p "$SWEAP_STATE_DIR/t4e/product-checks/F9-abcdef1"
+printf '{"milestone":"F9","finished":true,"status":"report","live":"skipped","live_reason":"docker down","date":"2026-12-19"}' > "$SWEAP_STATE_DIR/t4e/product-checks/F9-abcdef1/status.json"
+: > "$OSA_LOG"
+run_hook "$R" "gh pr merge 140 --squash"
+check_note "complete, product check finished: its status and report path" "Product check: live skipped (docker down), report $SWEAP_STATE_DIR/t4e/product-checks/F9-abcdef1/report.md."
+unset SWEAP_STATE_DIR
 
 # T5: a clean repo stays quiet (no false alarm on the happy path).
 : > "$OSA_LOG"
