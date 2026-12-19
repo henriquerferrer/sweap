@@ -145,8 +145,9 @@ review is asked for:
    - **Deliberate** → write one line into the project's surface contract
      (`ui.contract`, default `docs/ui/surface-contract.md`; create a
      `## Deliberate choices` section if it has none) naming the behaviour and
-     why it was chosen, so the check's readers see it and stop asking; archive
-     the note `declined: deliberate — <contract path>`.
+     why it was chosen; the next check reads that section and holds the
+     problem as `deliberate`, so it is never asked again. Archive the note
+     `declined: deliberate — <contract path>`.
    - **Drop** → archive the note `declined: dropped — <the human's reason>`.
    A note the human does not answer stays open; the next check updates it
    instead of filing a second one, and every kickoff lists it again.

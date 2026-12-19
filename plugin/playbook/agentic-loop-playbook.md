@@ -1678,9 +1678,11 @@ door. The doctrine:
   no backlog, audits, notes, research or earlier reports. The readers are
   `product-arm` (Read, Grep, Glob; `omitClaudeMd: true`) and the live arm
   `product-live`; `hooks/product-agent-guard.sh` denies them any path outside
-  the tree and the live arm's output directory, and denies the live arm
-  destructive docker verbs and git. Its Bash cannot be path-checked, and what
-  Claude Code passes every subagent (auto-memory, the session's own user
+  a running check's tree and output directory, and denies the live arm the
+  destructive container, service, kill and git commands it can recognise. That
+  shell guard is a seatbelt, not a jail: a shell line cannot be fully parsed,
+  so a variable, a project recipe or a `cat` outside the tree gets past it, and
+  what Claude Code passes every subagent (auto-memory, the session's own user
   messages) is not withheld; the report's `isolation:` line says so.
 - **The live arm** follows the kickoff's services ladder (it may run
   `services.up`; it never stops, recreates or prunes), takes an attempt suffix
@@ -1693,11 +1695,15 @@ door. The doctrine:
   matches against the last report's open findings and asks git whether the
   construct existed at the last check's commit: `introduced`, `regressed`,
   `newly seen`, `still open`; `fixed` only when the code at the new commit
-  shows it. The script computes every count. A diff that cannot be trusted
-  (the agent read a different number of earlier findings than the report
-  holds, or more than half came out new against a non-empty prior) files
-  nothing that run and carries the last ledger unchanged, so no problem gets a
-  second note under a fresh key.
+  shows it. The script computes every count. The ledger (the report's open
+  findings) holds questions too, each with its hold: `audit <M>` when the
+  milestone audit already held it, `deliberate` when the human said so (a line
+  in the surface contract), so neither is filed at a later milestone. A diff
+  that cannot be trusted (the agent read a different number of earlier
+  findings than the report holds, or more than half came out new against a
+  non-empty prior) files nothing that run and adds its new problems to the
+  ledger as `unconfirmed`, so the next run can match them and the trip does
+  not latch.
 - **Filing, through the notes flow, one note per problem.** A verified defect
   with the class security or data-loss (in any state), or wrong-data git calls
   introduced or regressed, is a `gap` note for the kickoff's harm triage.

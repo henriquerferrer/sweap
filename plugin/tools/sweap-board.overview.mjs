@@ -63,7 +63,9 @@ export function readRecords(projectDir, backlogDir) {
     let fm = null;
     try { fm = parseFrontmatter(readFileSync(join(dir, f), "utf8")).fm; } catch { /* listed, unreadable */ }
     const head = fm && /^[0-9a-f]{7,40}$/i.test(fm.range_head || "") ? fm.range_head : null;
-    return { milestone: f.replace(/\.md$/, ""), rangeHead: head };
+    // `product_check: expected` is stamped by the audit workflow since 0.53.0: only
+    // a milestone audited from then on is owed a product check.
+    return { milestone: f.replace(/\.md$/, ""), rangeHead: head, productCheck: (fm && fm.product_check) || null };
   });
 }
 
@@ -111,13 +113,20 @@ export async function gitFacts(git, records, backlogDir, cache = new Map()) {
   };
 }
 
-// The word and a state for one milestone's product check (null = none ran).
+// The ONE word for a milestone's product check, for the board, the terminal, the
+// notification and `sweap-product-check status`. null = no check on record.
+export function checkWord(c) {
+  if (!c) return "missing";
+  if (!c.finished) return "not finished";
+  if (c.status === "no-surface" || (c.live === "skipped" && c.live_kind === "no-surface")) return "no product surface";
+  if (c.live === "ran" || !c.live) return c.status === "partial" ? "ran, an arm was lost" : "ran";
+  if (c.live === "skipped") return `live skipped${c.live_reason ? ` (${String(c.live_reason).slice(0, 80)})` : ""}`;
+  return `live ${c.live}`;
+}
 export function productCheckOf(c) {
-  if (!c) return { state: "missing", word: "missing", path: null };
-  if (!c.finished) return { state: "unfinished", word: "not finished", path: null };
-  const live = c.live || "ran";
-  const word = c.status === "no-surface" ? "no product surface" : live === "ran" ? (c.status === "partial" ? "ran, an arm was lost" : "ran") : live === "skipped" ? `live skipped${c.live_reason ? ` (${String(c.live_reason).slice(0, 80)})` : ""}` : `live ${live}`;
-  return { state: c.status === "no-surface" ? "no-surface" : live, word, path: c.path || null };
+  const word = checkWord(c);
+  const state = !c ? "missing" : !c.finished ? "unfinished" : word === "no product surface" ? "no-surface" : c.live || "ran";
+  return { state, word, path: c && c.finished ? c.path || null : null };
 }
 
 const OWNER = { attended: "you", blocked: "you, a question to answer", deferred: "parked", todo: "the run" };
@@ -191,7 +200,8 @@ export function buildOverview({ items, index = [], records = [], baseline = [], 
       done: done.length, total: own.length + unreadable, unreadable,
       followupsOpen: open, followupsParked: followups.filter((i) => i.status === "deferred").length,
       audit: { state, date: at ? at.date : null, since },
-      check: checks && record ? productCheckOf(checks.get(id)) : null,
+      // Shown when a check exists; "missing" only when the record expects one.
+      check: checks && record && (checks.get(id) || record.productCheck === "expected") ? productCheckOf(checks.get(id)) : null,
       unaudited: !record && state !== "before-records" ? done.filter((i) => !i.handoff).length : 0,
       // Nothing left to do or look at, as far as was read. Anything unknown keeps
       // the milestone in view.

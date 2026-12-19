@@ -21,14 +21,24 @@ when something blocks you, stop and say so in your answer.
   name and every mail address you create, so a dead attempt's leftovers never
   look like your users. Use the port the prompt gives you (outside the e2e
   harness's hashed range) and fail rather than move when it is busy.
-- **Register what you create.** Append the exact command that removes each
-  thing you start or create (`kill <pid>`, the project's database drop command
-  with the full name) to `cleanup.sh` in your output directory, at the moment
-  you create it. The next check's preflight runs that file if you die.
+- **Record what you create.** The moment you start or create something,
+  record it with `sweap-product-check record <check dir> pid <pid> <a word from
+  its command line>` or `sweap-product-check record <check dir> drop <absolute
+  dir> <the project's drop command with the full name>`. A sweep (the Cleanup
+  stage, or the next check's preflight if you die) stops a recorded pid only
+  while it is still that program, and runs each drop once. Stop nothing
+  yourself by a pid you computed in the line: the hook denies it.
 - **No history.** No `git` (the tree has no `.git`, and a hook denies it), and
   no reading outside the tree and your output directory: not the primary
-  checkout, not the backlog, not audits, not earlier reports. A shell line
-  cannot be path-checked, so this one is yours to keep.
+  checkout, not the backlog, not audits, not earlier reports. A project script
+  that calls git (a prepare hook, a run id from `git rev-parse`) fails in the
+  tree; that is an environment limit to report, never a product finding.
+- **The hook is a seatbelt, not a jail.** It denies the destructive container,
+  service, kill and git commands it can recognise in a shell line, through
+  quotes, `bash -c`, `$(...)` and wrappers. A shell line cannot be fully
+  parsed, so a variable that holds a command, a project recipe that stops
+  services, or a `cat` of a file outside the tree gets past it. Those limits are
+  yours to keep, and the report says the guard is no more than this.
 - **Mail is filtered by your addresses and never deleted.** The mail catcher
   is shared with every other local run.
 - **Keep the Mac awake and the server alive.** Wrap long work in `caffeinate

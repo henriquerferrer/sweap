@@ -25,7 +25,7 @@ const PURE = new Function(`${pureSrc[1]}; return { parseArgs, lintTasks, rotateT
 const SHA = "a".repeat(40), PREV = "b".repeat(40);
 const F = (what, severity = "major", extra = {}) => ({ task: "T1", role: "owner", step: "1", what, where: "src/a.ts:1", severity, how: "read", deliberate: false, ...extra });
 const preflight = (over = {}) => ({
-  already: false, already_report: "", primary: "/p", repo: "app", default_branch: "main", sha: SHA, sha7: SHA.slice(0, 7), date: "2026-12-19",
+  already: false, already_report: "", running: "", tasks_blob: "", deliberate: [], primary: "/p", repo: "app", default_branch: "main", sha: SHA, sha7: SHA.slice(0, 7), date: "2026-12-19",
   backlog_dir: "roadmap/", dir: "/s/app/product-checks/F1-aaaaaaa", tree: "/s/app/product-checks/F1-aaaaaaa/tree", swept: [], excluded: ["roadmap/"],
   surface: "ui", surface_reason: "", final: false, docs: "README.md",
   live: { ok: true, kind: "ok", reason: "", services_up: "just up", harness: "playwright in e2e/", port: 3999 },
@@ -89,10 +89,11 @@ test("stage order: preflight first, arms after tasks, the report written before 
 test("preflight sweeps what earlier attempts left BEFORE it creates anything, and the tree is a git archive with no backlog", async () => {
   const { calls } = await runCheck();
   const p = calls[0].prompt;
-  const sweep = p.indexOf("SWEEP FIRST"), mk = p.indexOf("mkdir -p dir/live"), tree = p.indexOf("BUILD THE ARMS' TREE");
-  assert.ok(sweep > 0 && sweep < mk && mk < tree, "sweep, then the state dir, then the tree");
-  assert.match(p, /bash live\/cleanup\.sh/);
-  assert.match(p, /rm -rf <that dir>\/tree/);
+  const sweep = p.indexOf("SWEEP FIRST"), mk = p.indexOf("CLAIM THIS CHECK"), tree = p.indexOf("BUILD THE ARMS' TREE");
+  assert.ok(sweep > 0 && sweep < mk && mk < tree, "sweep, then claim the check, then the tree");
+  assert.match(p, /`sweap-product-check sweep-all STATE --except dir`/);
+  assert.match(p, /`sweap-product-check begin dir F1 <sha> true`/);
+  assert.match(p, /If it exits 4, another attempt of this check is running/);
   assert.match(p, /git -C P archive <sha> \| tar -x -C dir\/tree/);
   assert.doesNotMatch(p, /git clone|worktree add/, "no clone: a clone carries the history");
   for (const w of ["the backlog dir", "the backlog file", "audits", "discovered", "product-checks", "docs/research", "CLAUDE.md", "symlink"]) assert.ok(p.includes(w), `the tree excludes ${w}`);
@@ -153,13 +154,12 @@ test("live skipped: arm C is never dispatched, and the reason is in the report",
   assert.equal(out.status, "report", "a skipped live arm is a report, not a failure");
 });
 
-test("degraded and partial live runs file no arm-C-only gap note", async () => {
-  const secC = F("another account's records are listed", "critical", { how: "seen", where: "live/T3.png" });
+test("degraded and partial live runs file no arm-C-only gap note; a failed canary files nothing at all", async () => {
+  const secC = (task = "T1") => F("another account's records are listed", "critical", { how: "seen", where: "live/T3.png", task });
   const mergeSec = (p) => ({ problems: [...p.matchAll(/^([ABC]\d+) \(/gm)].map((m) => ({ title: `leak ${m[1]}`, severity: "critical", class: "security", kind: "defect", members: [m[1]], who: "staff", where: "x", evidence: "e" })), dropped: [] });
   for (const [name, c, want] of [
-    ["canary failed", () => goodC([secC], { canary: { page_served: true, signup: false, mail_read: true } }), "degraded"],
-    ["under half the pairs", () => goodC([secC], { pairs_run: 1, pairs_total: 4 }), "degraded"],
-    ["a service went down", () => goodC([secC], { stopped_early: { at_task: "T2", why: "postgres down" } }), "partial"],
+    ["under half the pairs", () => goodC([secC()], { pairs_run: 1, pairs_total: 4 }), "degraded"],
+    ["a service went down after the finding's task", () => goodC([secC("T1")], { stopped_early: { at_task: "T2", why: "postgres down" } }), "partial"],
   ]) {
     const { out, bundle } = await runCheck({ answers: { "arm C": c, merge: mergeSec } });
     assert.equal(out.live, want, name);
@@ -167,8 +167,18 @@ test("degraded and partial live runs file no arm-C-only gap note", async () => {
     assert.equal(n.action, "direction", `${name}: an arm-C-only finding from a ${want} live arm is a direction note, never a gap`);
     assert.match(n.why, /only the live arm saw it/);
   }
+  // A failed canary: nothing the live arm said stands. Not merged, not filed, not in the ledger.
+  const canary = await runCheck({ answers: { "arm C": () => goodC([secC(), F("booking page 500s", "critical", { task: "T2" })], { canary: { page_served: false, signup: false, mail_read: false } }), merge: mergeSec } });
+  assert.equal(canary.out.live, "degraded");
+  assert.equal(canary.bundle.notes.filter((n) => n.action !== "none").length, 0, "a broken environment is never filed as product bugs");
+  assert.match(canary.bundle.report, /^open: 0$/m);
+  assert.match(canary.bundle.report, /- live finding not used · T1 · .* · the canary failed/);
+  // Stopped early: what was logged at or after the stop is set aside, what came before stands.
+  const late = await runCheck({ answers: { "arm C": () => goodC([secC("T1"), F("late one", "critical", { task: "T2" })], { stopped_early: { at_task: "T2", why: "postgres down" } }), merge: mergeSec } });
+  assert.equal(late.bundle.notes.filter((n) => n.action !== "none").length, 1);
+  assert.match(late.bundle.report, /- live finding not used · T2 · late one · logged at or after T2/);
   // The same finding with the live arm fully run IS a gap.
-  const ran = await runCheck({ answers: { "arm C": () => goodC([secC]), merge: mergeSec } });
+  const ran = await runCheck({ answers: { "arm C": () => goodC([secC()]), merge: mergeSec } });
   assert.equal(ran.out.live, "ran");
   assert.equal(ran.bundle.notes.find((x) => x.cls === "security").action, "gap");
 });
@@ -181,10 +191,10 @@ test("a dead live arm is salvaged from its log and reported partial", async () =
   assert.equal(calls.find((c) => c.label === "salvage C").agentType, "sweap:product-arm", "salvage is a read-only reader");
 });
 
-test("arm C's prompt carries the live rules: attempt suffix from the shell, continue from the log, cleanup.sh, canary, liveness, caffeinate, port, timeout", async () => {
+test("arm C's prompt carries the live rules: attempt suffix from the shell, continue from the log, recorded resources, canary, liveness, caffeinate, port, timeout", async () => {
   const { calls } = await runCheck();
   const c = calls.find((x) => x.label === "arm C").prompt;
-  for (const w of [/date \+%s/, /arm-c\.log exists/, /continue after the last task/, /cleanup\.sh/, /CANARY before any task/, /LIVENESS before each task/, /caffeinate -i/, /port 3999/, /explicit timeout/, /never deep-link/, /delete nothing from it/, /cut from the end of the list/]) assert.match(c, w);
+  for (const w of [/date \+%s/, /arm-c\.log exists/, /continue after the last task/, /sweap-product-check sweep \S+ --keep-tree/, /sweap-product-check record \S+ drop/, /sweap-product-check record \S+ pid/, /the tree has no \.git/, /CANARY before any task/, /LIVENESS before each task/, /caffeinate -i/, /port 3999/, /explicit timeout/, /never deep-link/, /delete nothing from it/, /cut from the end of the list/]) assert.match(c, w);
   assert.doesNotMatch(c, /ask the human/i);
   const agent = readFileSync(join(PLUGIN, "agents", "product-live.md"), "utf8");
   for (const w of [/Never stop, recreate, restart or prune/, /records in the past, the present and the future/, /owned by or assigned to someone other/, /constraint or exception set over records that already exist/, /duplicates/, /never create through an API or a script a step the task itself tests/]) assert.match(agent, w);
@@ -291,8 +301,8 @@ test("merge coverage: a verified claim the merge agent left out becomes its own 
 
 test("counts are the script's: the frontmatter matches the lists, and no agent schema returns a count the report prints", async () => {
   const prev = { ...preflight().prev, sha: PREV, path: "r", open: [
-    { key: "pc-bbbbbbb-1", severity: "major", cls: "none", title: "old one", where: "a" },
-    { key: "pc-bbbbbbb-2", severity: "major", cls: "none", title: "old two", where: "b" },
+    { key: "pc-bbbbbbb-1", severity: "major", cls: "none", kind: "defect", hold: "", title: "old one", where: "a" },
+    { key: "pc-bbbbbbb-2", severity: "major", cls: "none", kind: "defect", hold: "", title: "old two", where: "b" },
   ], closed: [{ key: "pc-ccccccc-1", title: "fixed once" }], open_count: 2 };
   const { bundle } = await runCheck({ answers: {
     preflight: () => preflight({ prev }),
@@ -313,7 +323,8 @@ test("counts are the script's: the frontmatter matches the lists, and no agent s
   assert.equal(fm.fixed, "1");
   assert.equal(fm.questions, "1");
   assert.equal(fm.diff, `against ${PREV}`, "the diff held: a question is not counted as new");
-  assert.equal(fm.open, "4", "four open problems (the question is not an open finding)");
+  assert.equal(fm.open, "5", "four open problems and the open question: questions are in the ledger too");
+  assert.match(bundle.report, /^- pc-f1-aaaaaaa-\d+ · major · none · question · - · /m, "the question's ledger line says question");
   assert.deepEqual(bundle.status.counts, { introduced: 1, regressed: 1, newly_seen: 1, still_open: 1, fixed: 1, questions: 1 });
   // The report leads with the diff states, then questions.
   const order = ["## Introduced", "## Regressed", "## Newly seen", "## Still open", "## Fixed", "## Questions for you"].map((h) => bundle.report.indexOf(h));
@@ -334,7 +345,7 @@ test("fixed only on code evidence; a mismatched ledger read fails the diff; a fl
     { key: "k1", code_shows_fix: true, evidence: "a.ts:3 guard added" },
     { key: "k2", code_shows_fix: true, evidence: "" },
     { key: "k3", code_shows_fix: false, evidence: "not seen" },
-  ] }, "aaaaaaa");
+  ] }, "aaaaaaa", "F1");
   assert.deepEqual(d.earlier.map((e) => e.state), ["fixed", "not-seen", "not-seen"], "not seeing it, or claiming a fix with no code, is not fixed");
   assert.equal(d.failed, "");
   assert.match(applyDiff([], { ...prev, open_count: 5 }, { prev_entries_read: 3, problems: [], prev: [] }, "a").failed, /report says open: 5/);
@@ -344,9 +355,9 @@ test("fixed only on code evidence; a mismatched ledger read fails the diff; a fl
   const flood = applyDiff(ps, prev, { prev_entries_read: 3, problems: ps.map((_, i) => ({ index: i, prev_key: "", state: "introduced", evidence: "git" })), prev: [] }, "a");
   assert.match(flood.failed, /3 of 3 problems came out new/);
   // Baseline: no earlier check, everything newly seen, never "introduced".
-  const base = applyDiff(ps, { sha: "", open: [], closed: [] }, null, "abc1234");
+  const base = applyDiff(ps, { sha: "", open: [], closed: [] }, null, "abc1234", "F2.x");
   assert.deepEqual(base.problems.map((p) => p.state), ["newly-seen", "newly-seen", "newly-seen"]);
-  assert.deepEqual(base.problems.map((p) => p.key), ["pc-abc1234-1", "pc-abc1234-2", "pc-abc1234-3"]);
+  assert.deepEqual(base.problems.map((p) => p.key), ["pc-f2x-abc1234-1", "pc-f2x-abc1234-2", "pc-f2x-abc1234-3"]);
   assert.equal(base.failed, "");
   // "introduced" with no git evidence is newly seen; a key the prior never had is a new problem.
   const r = applyDiff([{ severity: "major" }, { severity: "major" }], prev, { prev_entries_read: 3, problems: [{ index: 0, prev_key: "", state: "introduced", evidence: "" }, { index: 1, prev_key: "nope", state: "matched", evidence: "x" }], prev: [] }, "a");
@@ -358,8 +369,8 @@ test("fixed only on code evidence; a mismatched ledger read fails the diff; a fl
 });
 
 // --- the filing matrix (the maintainer's decision 2) -------------------------------
-test("a failed diff files nothing, carries the last ledger unchanged, and closes nothing", async () => {
-  const prev = { ...preflight().prev, sha: PREV, path: "r", open: [{ key: "pc-bbbbbbb-1", severity: "critical", cls: "data-loss", title: "old", where: "a" }], closed: [], open_count: 1 };
+test("a failed diff files nothing and closes nothing; it carries the last ledger and adds its new problems as unconfirmed", async () => {
+  const prev = { ...preflight().prev, sha: PREV, path: "r", open: [{ key: "pc-bbbbbbb-1", severity: "critical", cls: "data-loss", kind: "defect", hold: "", title: "old", where: "a" }], closed: [], open_count: 1 };
   const { bundle } = await runCheck({ answers: {
     preflight: () => preflight({ prev }),
     "arm A": () => ({ findings: [F("same orphans", "critical")] }),
@@ -369,7 +380,30 @@ test("a failed diff files nothing, carries the last ledger unchanged, and closes
   assert.match(bundle.report, /^diff: failed \(the Diff agent read 0 earlier open findings, preflight counted 1\)$/m);
   assert.ok(bundle.notes.every((n) => n.action === "none"), "nothing filed, nothing closed");
   const open = bundle.report.split("## Open findings")[1].split("\n").filter((l) => /^- pc-/.test(l));
-  assert.deepEqual(open, ["- pc-bbbbbbb-1 · critical · data-loss · old · a"], "the last check's ledger, unchanged");
+  assert.deepEqual(open, ["- pc-bbbbbbb-1 · critical · data-loss · defect · - · old · a", "- pc-f1-aaaaaaa-1 · critical · data-loss · defect · unconfirmed · orphans · w"]);
+});
+
+test("the noise trip converges: a tripped run teaches the ledger its problems, so the next run matches them", async () => {
+  // The Diff stub matches by title against whatever ledger preflight hands it, as the real agent does.
+  const titleDiff = (prevOpen) => (prompt) => {
+    const now = [...prompt.matchAll(/^\[(\d+)\] \w+ · (.*?) · /gm)].map((m) => ({ i: Number(m[1]), title: m[2] }));
+    return { prev_entries_read: prevOpen.length, problems: now.map(({ i, title }) => { const o = prevOpen.find((x) => x.title === title); return { index: i, prev_key: o ? o.key : "", state: o ? "matched" : "newly-seen", evidence: "" }; }), prev: [] };
+  };
+  const titles = ["old 1", "old 2", "old 3", "old 4", "new 1", "new 2", "new 3", "new 4", "new 5"];
+  const arm = () => ({ findings: titles.map((t) => F(t)) });
+  const merge = (p) => ({ problems: [...p.matchAll(/^(A\d+) \(major, true, read\) owner · T1: (.*?) — /gm)].map((m) => ({ title: m[2], severity: "major", class: "none", kind: "defect", members: [m[1]], who: "o", where: "w", evidence: "e" })), dropped: [] });
+  let prevOpen = [1, 2, 3, 4].map((i) => ({ key: `pc-f0-bbbbbbb-${i}`, severity: "major", cls: "none", kind: "defect", hold: "", title: `old ${i}`, where: "w" }));
+  const fails = [];
+  const shas = ["c", "d", "e"].map((c) => c.repeat(40));
+  for (const [run, sha] of shas.entries()) {
+    const prev = { ...preflight().prev, sha: run ? shas[run - 1] : PREV, path: "r", open: prevOpen, closed: [], open_count: prevOpen.length };
+    const { bundle } = await runCheck({ args: { milestone: `F${run + 1}`, sha }, answers: { preflight: () => preflight({ sha, sha7: sha.slice(0, 7), prev }), "arm A": arm, merge, diff: titleDiff(prevOpen) } });
+    fails.push(/^diff: failed/m.test(bundle.report));
+    prevOpen = bundle.report.split("## Open findings")[1].split("\n").filter((l) => /^- pc-/.test(l)).map((l) => { const [key, severity, cls, kind, hold, title, where] = l.slice(2).split(" · "); return { key, severity, cls, kind, hold: hold === "-" ? "" : hold, title, where }; });
+  }
+  assert.deepEqual(fails, [true, false, false], "trips once, then converges");
+  assert.equal(prevOpen.length, 9, "every problem is in the ledger once");
+  assert.ok(prevOpen.every((o) => o.hold === ""), "a match clears unconfirmed");
 });
 
 test("the live arm's pair total is the script's, not the arm's", async () => {
@@ -427,21 +461,26 @@ test("the audit on the same commit dedupes: a problem it holds is reported, not 
     answers: {
       "arm A": () => ({ findings: [F("delete leaves the client's sessions", "critical")] }),
       merge: () => ({ problems: [{ title: "orphans", severity: "critical", class: "data-loss", kind: "defect", members: ["A1"], who: "o", where: "w", evidence: "e" }], dropped: [] }),
-      dedupe: (p) => ({ duplicates: [{ key: p.match(/(pc-\w+-\d+)/)[1], audit: "orphaned rows after delete" }] }),
+      dedupe: (p) => ({ duplicates: [{ key: p.match(/^(pc-[\w-]+) · /m)[1], held_by: "audit", match: "orphaned rows after delete" }] }),
     },
   });
   assert.match(calls.find((c) => c.label === "dedupe").prompt, /orphaned rows after delete/);
   assert.equal(bundle.notes[0].action, "none");
   assert.match(bundle.notes[0].why, /audit holds it/);
+  assert.match(bundle.report, /^- pc-f1-aaaaaaa-1 · critical · data-loss · defect · audit F1 · orphans · w$/m, "the hold is written into the ledger");
 });
 
 // --- telemetry and notifications ---------------------------------------------------
 test("yield and noise per arm are in the report, and the isolation level is stated honestly", async () => {
   const { bundle } = await runCheck({ answers: { "arm A": () => ({ findings: [F("x"), F("y", "minor")] }), verify: (p) => ({ verdicts: allTrue(p).verdicts.map((v) => ({ ...v, verdict: "false" })) }) } });
   assert.match(bundle.report, /\| code \| 2 \| 0 \| 0 \| 1 \| 0 \| 1 \|/);
-  assert.match(bundle.report, /^isolation: partial$/m);
+  assert.match(bundle.report, /^isolation: tree \+ guard \(shell guard is a seatbelt, not a jail\)$/m, "read off the agent types that ran");
   assert.match(bundle.report, /Not withheld: auto-memory and the session's own user messages/);
-  assert.match(bundle.report, /a shell line cannot be path-checked/);
+  assert.match(bundle.report, /that is a seatbelt, not a jail/);
+  const { isolationOf } = new Function(`${pureSrc[1]}; return { isolationOf };`)();
+  assert.equal(isolationOf({ arm: "sweap:product-arm", live: "product-live" }, true), "tree + guard (shell guard is a seatbelt, not a jail)");
+  assert.equal(isolationOf({ arm: "sweap:product-arm" }, true), "tree + guard for the readers; live arm unguarded");
+  assert.equal(isolationOf({}, false), "tree only (the guarded agents did not run)");
 });
 
 test("two non-ran live arms in a row, and the final milestone, notify; a missing harness does not", () => {
@@ -530,4 +569,121 @@ test("dedupe across runs: run 2 matches run 1's open finding and the tool update
     assert.equal(notes.length, 1, "one note, never two");
     assert.match(readFileSync(join(dir, "roadmap", "discovered", notes[0]), "utf8"), /## Seen again\n\n- 2027-01-02 ddddddd: still there\./);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- the hostile review's repros, kept as permanent tests -------------------------
+const ledgerOf = (report) => report.split("## Open findings")[1].split("## Closed findings")[0].split("\n").filter((l) => /^- pc-/.test(l)).map((l) => { const [key, severity, cls, kind, hold, title, where] = l.slice(2).split(" · "); return { key, severity, cls, kind, hold: hold === "-" ? "" : hold, title, where }; });
+const matchByTitle = (prevOpen) => (prompt) => {
+  const now = [...prompt.matchAll(/^\[(\d+)\] \w+ · (.*?) · /gm)].map((m) => ({ i: Number(m[1]), title: m[2] }));
+  return { prev_entries_read: prevOpen.length, problems: now.map(({ i, title }) => { const o = prevOpen.find((x) => x.title === title); return { index: i, prev_key: o ? o.key : "", state: o ? "matched" : "newly-seen", evidence: "" }; }), prev: [] };
+};
+const twoRuns = async (answers1, answers2 = answers1) => {
+  const one = await runCheck({ answers: answers1 });
+  const open = ledgerOf(one.bundle.report);
+  const sha2 = "d".repeat(40);
+  const prev = { ...preflight().prev, sha: SHA, path: "r", open, closed: [], open_count: open.length };
+  const two = await runCheck({ args: { milestone: "F2", sha: sha2 }, answers: { ...answers2, preflight: () => preflight({ sha: sha2, sha7: "ddddddd", prev, ...(answers2.pre || {}) }), diff: matchByTitle(open) } });
+  return { one, two, open };
+};
+const questionRun = {
+  "arm B": () => ({ findings: [F("two menu entries for one thing", "major", { deliberate: true })] }),
+  verify: () => ({ verdicts: [{ index: 0, verdict: "deliberate", severity: "major", evidence: "src/menu.ts:3" }] }),
+  merge: () => ({ problems: [{ title: "two menu entries for one thing", severity: "major", class: "none", kind: "question", members: ["B1"], who: "all", where: "src/menu.ts:3", evidence: "e" }], dropped: [] }),
+};
+
+test("R1/R1b: an unanswered question keeps its key and its one note across runs", async () => {
+  const { planNoteOps } = await import("../tools/sweap-product-check.mjs");
+  const { one, two } = await twoRuns(questionRun);
+  const k1 = one.bundle.notes[0].key, k2 = two.bundle.notes[0].key;
+  assert.equal(k2, k1, "the question is in the ledger, so run 2 matches it");
+  assert.equal(two.bundle.notes[0].action, "direction");
+  const ops = planNoteOps({ open: [{ productCheckKey: k1, file: "q.md", title: one.bundle.notes[0].title }] }, two.bundle.notes, { date: "d", sha7: "ddddddd" });
+  assert.deepEqual(ops.map((o) => o.op), ["update"], "an update, never a second note");
+});
+
+test("R1: a question the human called deliberate is never asked again (archived, or a line in the surface contract)", async () => {
+  const { planNoteOps } = await import("../tools/sweap-product-check.mjs");
+  const { one, two } = await twoRuns(questionRun);
+  const k1 = one.bundle.notes[0].key;
+  const ops = planNoteOps({ open: [], archived: [{ productCheckKey: k1, declined: "deliberate — docs/ui/surface-contract.md" }] }, two.bundle.notes);
+  assert.deepEqual(ops.map((o) => o.op), ["skip"]);
+  // Even with no archived note to match (a fresh clone, a lost key), the contract line holds it.
+  const fresh = await runCheck({ args: { milestone: "F1", sha: SHA, launched_by: "hand" }, answers: { ...questionRun, preflight: () => preflight({ deliberate: ["Two menu entries for the same screen are deliberate: one per role."] }), dedupe: (p) => { assert.match(p, /Two menu entries for the same screen are deliberate/); return { duplicates: [{ key: p.match(/^(pc-[\w-]+) · /m)[1], held_by: "deliberate", match: "line 1" }] }; } } });
+  assert.equal(fresh.bundle.notes[0].action, "none");
+  assert.match(fresh.bundle.notes[0].why, /held: deliberate/);
+  assert.match(fresh.bundle.report, / · question · deliberate · two menu entries/);
+});
+
+test("R3/S2: two checks at one commit never mint the same key", () => {
+  const { applyDiff } = PURE;
+  const prev = { sha: SHA, open: [{ key: "pc-f1-aaaaaaa-1", severity: "major", title: "a" }, { key: "pc-f2-aaaaaaa-1", severity: "major", title: "b" }], closed: [{ key: "pc-f2-aaaaaaa-2", title: "c" }], open_count: 2 };
+  const D = applyDiff([{ severity: "major" }, { severity: "major" }], prev, { prev_entries_read: 2, problems: [], prev: [] }, "aaaaaaa", "F2");
+  const keys = [...D.problems.map((p) => p.key), ...D.earlier.map((e) => e.key), ...prev.closed.map((c) => c.key)];
+  assert.equal(new Set(keys).size, keys.length, `duplicate keys: ${keys}`);
+  assert.deepEqual(D.problems.map((p) => p.key), ["pc-f2-aaaaaaa-3", "pc-f2-aaaaaaa-4"], "numbers already in the ledger are skipped");
+  assert.notEqual(applyDiff([{}], null, null, "aaaaaaa", "F1").problems[0].key, applyDiff([{}], null, null, "aaaaaaa", "F2").problems[0].key, "the milestone is in the key");
+  assert.equal(PURE.lintTasks([{ id: "T", roles: ["o"], goal: "check pc-f2-aaaaaaa-3 is gone", start: "home" }]).refused[0].why, "quotes a finding key");
+});
+
+test("R8/S3: a no-surface verdict carries the ledger; it never wipes it", async () => {
+  const prev = { ...preflight().prev, sha: PREV, path: "r", open: [{ key: "pc-f1-bbbbbbb-1", severity: "critical", cls: "data-loss", kind: "defect", hold: "", title: "orphans", where: "src/x.ts:3" }], closed: [{ key: "pc-f1-bbbbbbb-2", title: "gone" }], open_count: 1 };
+  const { bundle, out } = await runCheck({ answers: { preflight: () => preflight({ surface: "none", surface_reason: "looks like a library", prev }) } });
+  assert.match(bundle.report, /^open: 1$/m);
+  assert.deepEqual(ledgerOf(bundle.report).map((o) => o.key), ["pc-f1-bbbbbbb-1"]);
+  assert.match(bundle.report, /^- pc-f1-bbbbbbb-2 · gone$/m);
+  assert.equal(out.written, true, "the no-surface path says whether its write landed");
+});
+
+test("R11/M43: a deliberate choice with a harm class is a question for the human, never a gap", async () => {
+  const { bundle } = await runCheck({ answers: {
+    "arm A": () => ({ findings: [F("any staff can read every client's notes", "critical", { deliberate: true })] }),
+    verify: () => ({ verdicts: [{ index: 0, verdict: "deliberate", severity: "critical", evidence: "docs/ui/surface-contract.md:4" }] }),
+    merge: () => ({ problems: [{ title: "shared notes", severity: "critical", class: "security", kind: "defect", members: ["A1"], who: "staff", where: "src/n.ts:1", evidence: "e" }], dropped: [] }),
+  } });
+  assert.equal(bundle.notes[0].action, "direction");
+  assert.equal(PURE.fileAction({ severity: "critical", kind: "question", cls: "security", state: "introduced", arms: ["A"], key: "k" }, { live: "ran", inAudit: new Set() }).action, "direction");
+  assert.equal(PURE.fileAction({ severity: "critical", kind: "question", cls: "data-loss", state: "newly-seen", arms: ["C"], key: "k" }, { live: "ran", inAudit: new Set() }).action, "direction");
+});
+
+test("R12/S5: a problem the audit held at M is not filed at M+1 either: the hold is in the ledger", async () => {
+  const sec = { "arm A": () => ({ findings: [F("staff read other accounts' notes", "critical")] }), merge: () => ({ problems: [{ title: "cross-account notes", severity: "critical", class: "security", kind: "defect", members: ["A1"], who: "staff", where: "w", evidence: "e" }], dropped: [] }) };
+  const { one, two } = await twoRuns(
+    { ...sec, dedupe: (p) => ({ duplicates: [{ key: p.match(/^(pc-[\w-]+) · /m)[1], held_by: "audit", match: "authz finding 3" }] }) },
+    { ...sec, dedupe: () => ({ duplicates: [] }) },
+  );
+  assert.equal(one.bundle.notes[0].action, "none");
+  assert.equal(two.bundle.notes[0].action, "none", "the M+1 check inherits the hold");
+  assert.match(two.bundle.notes[0].why, /held: audit F1/);
+});
+
+test("S10: the bundle carries a digest, and the tool computes the same one", async () => {
+  const { digestOf } = await import("../tools/sweap-product-check.mjs");
+  const wf = new Function(`${pureSrc[1]}; return digestOf;`)();
+  for (const t of ["", "{}", JSON.stringify({ a: "é — ü", n: [1, 2, 3] }), "x".repeat(10000)]) assert.equal(wf(t), digestOf(t));
+  const { calls, bundle } = await runCheck();
+  const w = calls.find((c) => c.label === "write").prompt;
+  const d = w.match(/sweap-product-check unpack \S+ (\S+)`/)[1];
+  assert.equal(d, digestOf(JSON.stringify(bundle)), "the digest in the prompt is the bundle's");
+});
+
+test("S1/M40: tasks.md keeps a Dropped section, and the human's dropped goals reach the Tasks stage and stay out", async () => {
+  const md = PURE.renderTasks("F1", "2026-12-19", [{ id: "T1", roles: ["owner"], goal: "sign up", start: "home", priority: 1 }], ["hand the machine over"]);
+  assert.match(md, /\n## Dropped\n\n- hand the machine over\n/);
+  assert.ok(md.indexOf("\n## Tasks\n") < md.indexOf("\n## Dropped\n"));
+  const prev = { ...preflight().prev, dropped_goals: ["hand the machine over"] };
+  const { calls, bundle } = await runCheck({ answers: { preflight: () => preflight({ prev }), tasks: () => ({ roles: ["owner"], first_run: false, tasks: [{ id: "T1", roles: ["owner"], goal: "sign up", start: "home", priority: 1, source: "saved" }, { id: "T9", roles: ["owner"], goal: "Hand the machine over", start: "home", priority: 2, source: "extra" }] }) } });
+  const tp = calls.find((c) => c.label === "tasks").prompt;
+  assert.match(tp, /it is the human's copy and their edits win/);
+  assert.match(tp, /Never re-add a dropped goal: "hand the machine over"/);
+  assert.match(bundle.tasks_md, /## Dropped\n\n- hand the machine over/);
+  assert.doesNotMatch(bundle.tasks_md.split("\n## Dropped\n")[0], /Hand the machine over/i);
+  assert.equal(bundle.status.tasks_blob, "", "status carries the blob of the committed copy it started from");
+});
+
+test("S6: a launch that finds another attempt of the same check running stops, and the sweep is the tool's", async () => {
+  const { out, labels } = await runCheck({ answers: { preflight: () => preflight({ running: "a check of F1 at aaaaaaa started 2026-12-19T10:00:00Z and has not finished" }) } });
+  assert.equal(out.status, "stopped");
+  assert.match(out.reason, /resume that run by its id/);
+  assert.deepEqual(labels, ["preflight"]);
+  assert.doesNotMatch(SRC, /bash [^`]*cleanup\.sh/, "no agent-written shell file is replayed");
 });

@@ -63,6 +63,7 @@ const parseArgs = (a) => {
     audit_findings: Array.isArray(a.audit_findings) ? a.audit_findings.filter((f) => f && typeof f === 'object').map((f) => ({ title: oneLine(f.title, 200), file: oneLine(f.file, 200) })) : [],
     launched_by: a.launched_by === 'hand' ? 'hand' : 'audit',
     roles: Array.isArray(a.roles) ? a.roles.map((r) => oneLine(r, 60)).filter(Boolean) : [],
+    recheck: a.recheck === true,
   }
 }
 
@@ -71,7 +72,7 @@ const parseArgs = (a) => {
 // file path is a hint drawn from what was already found, and it primes the arms
 // that read the list: refused, and listed in the report.
 const TASK_HINTS = [
-  [/\bpc-[0-9a-f]{7}-\d+\b/i, 'quotes a finding key'],
+  [/\bpc-(?:[a-z0-9]+-)?[0-9a-f]{7}-\d+\b/i, 'quotes a finding key'],
   [/\b[A-Z]{1,4}\d+(?:\.\d+)+\b/, 'quotes an item id'],
   [/[\w@.-]*\/[\w@./-]*\.[A-Za-z]{1,5}\b/, 'quotes a file path'],
   [/\b[\w-]+\.(?:tsx?|jsx?|mjs|cjs|py|rb|go|rs|vue|svelte|sql|php|java|kt|swift|dart|cs)\b/, 'quotes a source file'],
@@ -200,37 +201,47 @@ const mergeCoverage = (merged, pool) => {
 
 // NEW SINCE LAST, DECIDED BY GIT. The agent matches; the script decides what a
 // match may mean:
-//   still-open  — matched an open finding of the last check (worse when its severity rose);
-//   regressed   — matched a finding the last check recorded as fixed;
+//   still-open  — matched an open entry of the last check's ledger (worse when its
+//                 severity rose); questions are in that ledger too, so an
+//                 unanswered question keeps its key and its one note;
+//   regressed   — matched an entry the last check recorded as fixed;
 //   introduced  — no match, and the git check says it was absent at the last check's commit;
 //   newly-seen  — no match and no such evidence: it was there before, nobody saw it;
-//   fixed       — an earlier open finding not seen now, and the code at the new
+//   fixed       — an earlier open entry not seen now, and the code at the new
 //                 commit shows the fix (code_shows_fix with evidence); otherwise it
 //                 stays open as not-seen.
+// A matched entry keeps its `hold` (the audit holds it, or the human called it
+// deliberate), so a hold outlives the milestone that set it; `unconfirmed` (seen
+// once, during a failed diff) is cleared by the match.
 // With no earlier check every problem is newly seen (a baseline).
 // The sanity check: the agent must say how many earlier entries it read, and the
 // number must equal what preflight counted. A mismatch, a dead Diff agent, or more
-// than half of the problems coming out new against a non-empty prior marks the
-// diff failed: nothing is filed that run, and the open ledger is carried as it was.
-const applyDiff = (problems, prev, diff, sha7) => {
+// than half of the (non-question) problems coming out new against a non-empty
+// prior marks the diff failed: nothing is filed that run (see buildLedger).
+//
+// KEYS: pc-<milestone>-<sha7>-<n>, skipping any number the ledger already holds,
+// so two checks at one commit (two milestones, no merge between) never share one.
+const keyFor = (milestone, sha7, n) => `pc-${String(milestone).toLowerCase().replace(/[^a-z0-9]+/g, '')}-${sha7}-${n}`
+const applyDiff = (problems, prev, diff, sha7, milestone = 'm') => {
   const open = (prev && prev.open) || [], closed = (prev && prev.closed) || []
   const openKeys = new Map(open.map((o) => [o.key, o])), closedKeys = new Set(closed.map((c) => c.key))
+  const taken = new Set([...openKeys.keys(), ...closedKeys])
   const rows = new Map(((diff && diff.problems) || []).filter((r) => r && Number.isInteger(r.index)).map((r) => [r.index, r]))
   const used = new Set()
   let n = 0
+  const mint = () => { let k; do { n += 1; k = keyFor(milestone, sha7, n) } while (taken.has(k)); taken.add(k); return k }
   const out = problems.map((p, i) => {
     const r = rows.get(i)
     const k = r && typeof r.prev_key === 'string' ? r.prev_key.trim() : ''
     if (k && openKeys.has(k) && !used.has(k)) {
       used.add(k)
       const was = openKeys.get(k)
-      return { ...p, key: k, state: 'still-open', worse: sevRank(p.severity) < sevRank(was.severity), was: sevOf(was.severity), diffEvidence: oneLine(r.evidence, 300) }
+      const hold = was.hold && was.hold !== 'unconfirmed' ? oneLine(was.hold, 60) : ''
+      return { ...p, key: k, hold, state: 'still-open', worse: sevRank(p.severity) < sevRank(was.severity), was: sevOf(was.severity), diffEvidence: oneLine(r.evidence, 300) }
     }
-    if (k && closedKeys.has(k) && !used.has(k)) { used.add(k); return { ...p, key: k, state: 'regressed', diffEvidence: oneLine(r.evidence, 300) } }
-    n += 1
-    const key = `pc-${sha7}-${n}`
+    if (k && closedKeys.has(k) && !used.has(k)) { used.add(k); return { ...p, key: k, hold: '', state: 'regressed', diffEvidence: oneLine(r.evidence, 300) } }
     const introduced = !!(prev && prev.sha) && r && r.state === 'introduced' && String(r.evidence ?? '').trim()
-    return { ...p, key, state: introduced ? 'introduced' : 'newly-seen', diffEvidence: oneLine(r && r.evidence, 300) }
+    return { ...p, key: mint(), hold: '', state: introduced ? 'introduced' : 'newly-seen', diffEvidence: oneLine(r && r.evidence, 300) }
   })
   const pr = new Map(((diff && diff.prev) || []).filter((x) => x && typeof x.key === 'string').map((x) => [x.key, x]))
   const earlier = open.filter((o) => !used.has(o.key)).map((o) => {
@@ -244,13 +255,62 @@ const applyDiff = (problems, prev, diff, sha7) => {
     else if (!diff) failed = 'the Diff agent returned nothing'
     else if (Number(diff.prev_entries_read) !== open.length) failed = `the Diff agent read ${Number(diff.prev_entries_read) || 0} earlier open findings, preflight counted ${open.length}`
     else if (open.length > 0) {
-      // Questions are not findings the last check could have listed as open.
+      // Questions are not counted: a check asks new ones as the product grows.
       const judged = out.filter((p) => p.kind !== 'question')
       const fresh = judged.filter((p) => p.state === 'introduced' || p.state === 'newly-seen').length
       if (judged.length && fresh * 2 > judged.length) failed = `${fresh} of ${judged.length} problems came out new against ${open.length} earlier open findings`
     }
   }
   return { problems: out, earlier, failed }
+}
+
+// THE LEDGER the next check diffs against ("## Open findings" and "## Closed
+// findings" in the report). Questions are in it, with every entry's kind and hold.
+// A FAILED DIFF carries the last ledger and ADDS this run's unmatched problems as
+// `unconfirmed` (no note filed for them). The next run can then match them, so
+// the trip converges instead of latching: a ledger that never learned this run's
+// problems would trip on the same problems at every later run.
+const ledgerEntry = (p) => ({ key: p.key, severity: sevOf(p.severity), cls: CLASSES.includes(p.cls) ? p.cls : 'none', kind: KINDS.includes(p.kind) ? p.kind : 'defect', hold: oneLine(p.hold, 60), title: oneLine(p.title, 200), where: oneLine(p.where, 200) })
+const buildLedger = (D, prev) => {
+  const prevOpen = (prev && prev.open) || [], prevClosed = (prev && prev.closed) || []
+  if (D.failed) {
+    const known = new Set(prevOpen.map((o) => o.key))
+    return {
+      open: [...prevOpen.map(ledgerEntry), ...D.problems.filter((p) => !known.has(p.key) && (p.state === 'introduced' || p.state === 'newly-seen')).map((p) => ledgerEntry({ ...p, hold: 'unconfirmed' }))],
+      closed: prevClosed.map((c) => ({ key: c.key, title: oneLine(c.title, 200) })),
+    }
+  }
+  const now = new Set(D.problems.map((p) => p.key))
+  return {
+    open: [...D.problems.map(ledgerEntry), ...D.earlier.filter((e) => e.state === 'not-seen').map(ledgerEntry)],
+    closed: [...prevClosed, ...D.earlier.filter((e) => e.state === 'fixed')].filter((c) => !now.has(c.key)).map((c) => ({ key: c.key, title: oneLine(c.title, 200) })),
+  }
+}
+
+// A BROKEN ENVIRONMENT IS NEVER A PRODUCT BUG. When the live arm's canary failed,
+// none of its findings stand; when it stopped early, nothing it logged at or after
+// the task where it stopped stands. They are listed, never merged or filed.
+const keepLiveFindings = (findings, live, armC, taskIds) => {
+  const fs = findings || []
+  if (!armC) return { kept: fs, dropped: [] }
+  const c = armC.canary || {}
+  const canaryFailed = c.page_served !== true || c.signup !== true || c.mail_read === false
+  if (canaryFailed) return { kept: [], dropped: fs.map((f) => ({ ...f, dropWhy: 'the canary failed' })) }
+  const at = armC.stopped_early && armC.stopped_early.at_task ? (taskIds || []).indexOf(String(armC.stopped_early.at_task)) : -1
+  if (at < 0) return { kept: fs, dropped: [] }
+  const late = (f) => { const i = (taskIds || []).indexOf(String(f.task)); return i < 0 || i >= at }
+  return { kept: fs.filter((f) => !late(f)), dropped: fs.filter(late).map((f) => ({ ...f, dropWhy: `logged at or after ${oneLine(armC.stopped_early.at_task, 20)}, where the environment went down` })) }
+}
+
+// The bundle's digest (cyrb53 over the JSON text, as hex). Not a security hash: it
+// catches a copy that dropped a note, changed a key or cut the report. The same
+// function is in tools/sweap-product-check.mjs; a test checks they agree.
+const digestOf = (str) => {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57
+  for (let i = 0; i < str.length; i++) { const ch = str.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677) }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  return `${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}:${str.length}`
 }
 
 // THE FILING RULE (the maintainer's, 2026-12-19). One note per problem, through
@@ -273,6 +333,9 @@ const fileAction = (p, ctx) => {
   if (ctx && ctx.diffFailed) return { action: 'none', why: 'the diff against the last check failed: nothing is filed, so nothing is filed twice' }
   if (!isMajor(p.severity) && p.kind !== 'question') return { action: 'none', why: 'minor: report only' }
   if (ctx && ctx.inAudit && ctx.inAudit.has(p.key)) return { action: 'none', why: 'the milestone audit holds it on the same commit' }
+  // A hold outlives the milestone that set it: an audit follow-up item, or a
+  // choice the human called deliberate (a line in the surface contract).
+  if (p.hold && p.hold !== 'unconfirmed') return { action: 'none', why: `held: ${p.hold}` }
   if (p.kind === 'question') return { action: 'direction', why: 'is this deliberate?' }
   const liveOnly = p.arms && p.arms.length === 1 && p.arms[0] === 'C'
   if (liveOnly && ctx.live !== 'ran') return { action: 'direction', why: `only the live arm saw it, and the live arm ${ctx.live}` }
@@ -355,7 +418,7 @@ const renderReport = (r) => {
     `# Product check ${oneLine(r.milestone, 40)}, ${oneLine(r.date, 10)}`,
     '',
     r.surfaceNone ? 'This project has no product surface (no routes or screens), so there is nothing for the check to walk. Not a failure.' : `Checked ${r.tasks} tasks (${r.pairs} role-task pairs) at ${oneLine(r.sha, 12)}. Live arm: ${live}.`,
-    ...(r.diffFailed ? ['', `The diff against the last check failed (${oneLine(r.diffFailed, 200)}), so this run could not tell old problems from new: nothing was filed, and the open findings below are the last check's, carried unchanged. The next check tries again.`] : []),
+    ...(r.diffFailed ? ['', `The diff against the last check failed (${oneLine(r.diffFailed, 200)}), so this run could not tell old problems from new: nothing was filed. The open findings below are the last check's, plus this run's unmatched problems marked unconfirmed, so the next check can match them.`] : []),
     '',
     ...section('Introduced', by('introduced')),
     ...section('Regressed', by('regressed')),
@@ -371,6 +434,7 @@ const renderReport = (r) => {
       ...r.cut.map((t) => `- cut · ${oneLine(t, 20)} (goes first next time)`),
       ...r.refusedTasks.map((t) => `- task refused · ${oneLine(t.goal, 120)} · ${t.why}`),
       ...r.lostArms.map((a) => `- arm ${a} (${ARM_NAMES[a]}) returned nothing`),
+      ...(r.liveDropped || []).map((f) => `- live finding not used · ${oneLine(f.task, 20)} · ${oneLine(f.what, 160)} · ${oneLine(f.dropWhy, 120)}`),
     ]),
     ...section('Dropped', [
       ...r.falseClaims.map((f) => `- ${f.arm}${f.index + 1} · false · ${oneLine(f.what, 200)} · ${oneLine(f.verifyEvidence, 200)}`),
@@ -385,9 +449,9 @@ const renderReport = (r) => {
     '',
     '## Open findings',
     '',
-    'Read by the next check to tell new from old. One line each: key · severity · class · title · where.',
+    'Read by the next check to tell new from old. One line each: key · severity · class · kind · hold · title · where. Questions are here too; hold is "-", "audit <M>", "deliberate" or "unconfirmed".',
     '',
-    ...r.open.map((o) => `- ${o.key} · ${o.severity} · ${o.cls} · ${oneLine(o.title, 200)} · ${oneLine(o.where, 200)}`),
+    ...r.open.map((o) => `- ${o.key} · ${o.severity} · ${o.cls} · ${o.kind || 'defect'} · ${o.hold || '-'} · ${oneLine(o.title, 200)} · ${oneLine(o.where, 200)}`),
     '',
     '## Closed findings',
     '',
@@ -398,6 +462,14 @@ const renderReport = (r) => {
     `- ${r.isolationDetail}`,
     '',
   ].join('\n')
+}
+
+// What the arms ran as decides the isolation level the report states.
+const isolationOf = (types, liveDispatched) => {
+  const is = (t, n) => typeof t === 'string' && (t === n || t.endsWith(`:${n}`))
+  const readers = is(types && types.arm, 'product-arm')
+  const live = !liveDispatched || is(types && types.live, 'product-live')
+  return readers && live ? 'tree + guard (shell guard is a seatbelt, not a jail)' : readers ? 'tree + guard for the readers; live arm unguarded' : 'tree only (the guarded agents did not run)'
 }
 
 // Two non-ran live arms in a row (a missing harness does not count: it is a
@@ -464,10 +536,11 @@ const STATE_ROOT = '${SWEAP_STATE_DIR:-$HOME/.local/state/sweap}'
 phase('Preflight')
 const PREFLIGHT = {
   type: 'object',
-  required: ['already', 'primary', 'repo', 'default_branch', 'sha', 'sha7', 'date', 'backlog_dir', 'dir', 'tree', 'swept', 'excluded', 'surface', 'surface_reason', 'live', 'prev', 'final', 'docs'],
+  required: ['already', 'running', 'primary', 'repo', 'default_branch', 'sha', 'sha7', 'date', 'backlog_dir', 'dir', 'tree', 'swept', 'excluded', 'surface', 'surface_reason', 'live', 'prev', 'final', 'docs'],
   properties: {
     already: { type: 'boolean', description: 'true when a finished check for this milestone and commit exists (status.json finished, or a committed report with this sha)' },
     already_report: { type: 'string', description: 'its report path when already is true, else ""' },
+    running: { type: 'string', description: '"" unless `sweap-product-check begin` exited 4; then its message' },
     primary: { type: 'string', description: 'absolute path of the primary checkout' },
     repo: { type: 'string', description: 'basename of the primary checkout' },
     default_branch: { type: 'string' },
@@ -499,16 +572,18 @@ const PREFLIGHT = {
       properties: {
         sha: { type: 'string', description: 'the commit the last check ran on, "" when there is none' },
         path: { type: 'string' },
-        open: { type: 'array', items: { type: 'object', required: ['key', 'severity', 'cls', 'title', 'where'], properties: { key: { type: 'string' }, severity: { type: 'string' }, cls: { type: 'string' }, title: { type: 'string' }, where: { type: 'string' } } } },
+        open: { type: 'array', items: { type: 'object', required: ['key', 'severity', 'cls', 'kind', 'hold', 'title', 'where'], properties: { key: { type: 'string' }, severity: { type: 'string' }, cls: { type: 'string' }, kind: { type: 'string', description: 'defect, missing-capability or question; defect when the line has no kind column' }, hold: { type: 'string', description: '"" for "-" or a line with no hold column' }, title: { type: 'string' }, where: { type: 'string' } } } },
         closed: { type: 'array', items: { type: 'object', required: ['key', 'title'], properties: { key: { type: 'string' }, title: { type: 'string' } } } },
         open_count: { type: 'integer', description: 'the `open:` number in that report\'s frontmatter' },
         cut: { type: 'array', items: { type: 'string' }, description: 'task ids that report lists as cut' },
-        dropped_goals: { type: 'array', items: { type: 'string' }, description: 'the goals under "## Dropped" in the saved tasks.md' },
+        dropped_goals: { type: 'array', items: { type: 'string' }, description: 'the goals under "## Dropped" in the committed tasks.md AND in the newest not-yet-landed state copy, both lists joined' },
         live_status: { type: 'string', description: 'the first word of its live: line, "" when none' },
         live_kind: { type: 'string', description: 'its status.json live_kind, "" when unknown' },
       },
     },
     final: { type: 'boolean', description: 'true when this milestone holds the launch: true item, or no milestone after it in the index has open items' },
+    tasks_blob: { type: 'string', description: '`git rev-parse origin/<default>:<backlog.dir>product-checks/tasks.md`, or "" when there is none' },
+    deliberate: { type: 'array', items: { type: 'string' }, description: 'the lines under "## Deliberate choices" in the surface contract on origin/<default>, verbatim; [] when there are none' },
     docs: { type: 'string', description: 'tree-relative paths of the product docs and the surface contract (ui.contract, default docs/ui/surface-contract.md), comma separated' },
   },
 }
@@ -516,13 +591,13 @@ const pre = await callAs('stage',
   `You are the Preflight of an unattended product check of milestone ${M}. Follow these steps in order and return the JSON. Run every command yourself; ask nobody; never stop, recreate or prune a container; never edit a tracked file.\n\n` +
     `1. Resolve the primary checkout P: the parent of \`git rev-parse --path-format=absolute --git-common-dir\`. repo = basename of P. Read the \`## sweap config\` block of P/CLAUDE.md for backlog.dir (default roadmap/), backlog.file, services.up, ui.contract. default_branch from \`git -C P symbolic-ref --short refs/remotes/origin/HEAD\` (strip origin/), else main. \`git -C P fetch -q origin <default>\`.\n` +
     `2. The commit: ${A.sha ? `${A.sha} — resolve it with \`git -C P rev-parse --verify ${A.sha}^{commit}\` and return the full 40-hex sha.` : `\`git -C P rev-parse origin/<default>\` (no commit was pinned by the caller).`} sha7 = its first 7. date = \`date -u +%F\`.\n` +
-    `3. STATE = "${STATE_ROOT}/<repo>/product-checks", dir = STATE/${M}-<sha7>. ALREADY DONE? If dir/status.json says "finished": true and dir/report.md exists, or a file in <default>'s <backlog.dir>product-checks/ (\`git -C P ls-tree --name-only origin/<default> <backlog.dir>product-checks/\`, read with git show) has frontmatter milestone: ${M} and sha: <the full sha>: set already true, already_report to that path, and return now with the other fields filled as far as known (empty strings and lists for the rest).\n` +
-    `4. SWEEP FIRST, before anything else is created. For every directory under STATE: if it has live/cleanup.sh and its status.json does not say "cleaned": true, run \`bash live/cleanup.sh\` from that directory (it stops only the server that attempt started and drops only the database it created); then \`rm -rf <that dir>/tree\`. Also remove any tree under dir itself. List each action in swept.\n` +
-    `5. \`mkdir -p dir/live\`. Write dir/status.json: {"milestone":"${M}","sha":"<sha>","started":"<date -u +%FT%TZ>","finished":false,"audit_expected":${A.launched_by !== 'hand'}}.\n` +
+    `3. STATE = "${STATE_ROOT}/<repo>/product-checks", dir = STATE/${M}-<sha7>. ALREADY DONE?${A.recheck ? ' The human asked to check this commit again (recheck): skip this step.' : ` If dir/status.json says "finished": true and dir/report.md exists, or a file in <default>'s <backlog.dir>product-checks/ (\`git -C P ls-tree --name-only origin/<default> <backlog.dir>product-checks/\`, read with git show) has frontmatter milestone: ${M} and sha: <the full sha>: set already true, already_report to that path, and return now with the other fields filled as far as known (empty strings and lists for the rest).`}\n` +
+    `4. SWEEP FIRST, before anything else is created: \`sweap-product-check sweep-all STATE --except dir\` (it stops only processes the earlier attempts recorded and that are still the same command, drops only the databases they recorded, removes their trees, marks each swept directory cleaned, and leaves alone a check that is still running). Put its output lines in swept.\n` +
+    `5. CLAIM THIS CHECK: \`sweap-product-check begin dir ${M} <sha> ${A.launched_by !== 'hand'}${A.recheck ? ' --recheck' : ''}\`. It sweeps what a dead earlier attempt of this same check left, writes dir/status.json and dir/live. If it exits 4, another attempt of this check is running: put its message in running and return at once (other fields as far as known).\n` +
     `6. BUILD THE ARMS' TREE: \`mkdir dir/tree && git -C P archive <sha> | tar -x -C dir/tree\` (no .git: the arms get files, never history). Then delete from the tree, and list in excluded: the backlog dir, the backlog file, every directory named audits, discovered, product-checks or sessions, docs/research, .claude/, and every CLAUDE.md, AGENTS.md and CLAUDE.local.md at any depth. Delete every symlink in the tree whose target resolves outside it.\n` +
     `7. SURFACE: "ui" when the tree has product screens a user meets (routes, pages, screens of a web or mobile app), else "none" with the reason (a library, a CLI, a pure API).\n` +
     `8. THE LIVE ARM'S GATE. ok only when ALL hold: a Playwright (or equivalent) e2e harness that brings the app up locally with throwaway data; per-run isolation from that harness (a database the project's own script creates and drops per run id, never the dev database or one fixed database a run could share); fake mail, SMS and billing (a local mail catcher, fake providers); local pages only, never staging or production; surface is ui. Bring services up exactly as /sweap:milestone's environment pre-flight does: if services.up is declared, \`docker info\`; if that fails on macOS with the docker CLI present, \`open -a Docker\` and poll \`docker info\` every 3 s for up to 90 s; then run services.up. Never stop, recreate or prune anything. Then, for the commands the live arm will need (the database create and drop scripts in list or dry-run mode, \`kill -0 $$\`), run each once harmlessly; a refusal makes kind "permission". kind: "no-harness" when the project has no such harness (a standing fact), "environment" when a service would not come up, "permission" when a command was refused, "no-surface" when surface is none. Pick port: a free port outside the harness's hashed e2e port range when it declares one (check the port and its neighbours are free with lsof).\n` +
-    `9. THE LAST CHECK. Among STATE's other directories with status.json "finished": true, and the reports in <default>'s <backlog.dir>product-checks/ (not tasks.md), take the newest by date then started. From its report: sha (frontmatter), path, the "## Open findings" lines (key · severity · class · title · where) as open, the "## Closed findings" lines as closed, open_count from its \`open:\` frontmatter, the task ids its "## Not runnable or cut" section lists as cut, live_status (first word of its live: line), live_kind from its status.json if there is one. dropped_goals: the lines under "## Dropped" of the newest tasks.md (STATE's newest, else <default>'s <backlog.dir>product-checks/tasks.md). No earlier check: sha "", every list empty, open_count 0.\n` +
+    `9. THE LAST CHECK. Among STATE's other directories with status.json "finished": true, and the reports in <default>'s <backlog.dir>product-checks/ (not tasks.md), take the newest by date then started. From its report: sha (frontmatter), path, the "## Open findings" lines as open (each line is key · severity · class · kind · hold · title · where; an older line without the kind and hold columns is key · severity · class · title · where), the "## Closed findings" lines as closed, open_count from its \`open:\` frontmatter, the task ids its "## Not runnable or cut" section lists as cut, live_status (first word of its live: line), live_kind from its status.json if there is one. No earlier check: sha "", every list empty, open_count 0. dropped_goals: the "## Dropped" lines of <default>'s <backlog.dir>product-checks/tasks.md (the human's copy) joined with those of the newest state tasks.md whose status.json has no landed_pr. tasks_blob: \`git -C P rev-parse origin/<default>:<backlog.dir>product-checks/tasks.md\` or "". deliberate: the lines under "## Deliberate choices" in the surface contract on origin/<default>.\n` +
     `10. final: true when ${M} holds an item with \`launch: true\`, or no milestone after ${M} in the backlog index has an item that is not done.\n` +
     `11. docs: the tree-relative paths of the product docs (README, docs/ minus research) and the surface contract, comma separated.\n\n` +
     `Return the JSON. Read no item file, note, audit or earlier report beyond what steps 3 and 9 name.`,
@@ -534,29 +609,36 @@ if (P.already) {
   log(`${M} was already checked at ${P.sha7 || A.sha}: ${P.already_report}`)
   return { status: 'already-done', milestone: M, sha: P.sha, report_path: P.already_report || null }
 }
+if (P.running) return { status: 'stopped', milestone: M, sha: P.sha || null, reason: `another attempt of this check is running or died less than 3 hours ago (${oneLine(P.running, 200)}): resume that run by its id instead of launching a new one` }
 if (!/^[0-9a-f]{40}$/.test(String(P.sha))) return { status: 'stopped', milestone: M, reason: `preflight resolved the commit as "${P.sha}", not 40 hex` }
 if (A.sha && /^[0-9a-f]{40}$/.test(A.sha) && P.sha !== A.sha) return { status: 'stopped', milestone: M, reason: `preflight resolved ${P.sha}, not the pinned ${A.sha}` }
 const sha7 = P.sha.slice(0, 7)
 const prev = P.prev && P.prev.sha ? P.prev : { sha: '', open: [], closed: [], cut: [], dropped_goals: (P.prev && P.prev.dropped_goals) || [], live_status: '', live_kind: '' }
 if (P.swept.length) log(`swept: ${P.swept.join('; ')}`)
-const ISOLATION = 'partial'
+// The isolation level is read off what actually ran: which agent types the
+// readers resolved to (only product-arm and product-live are guarded). The shell
+// guard on the live arm is a seatbelt, not a jail: it denies the destructive
+// commands it can recognise, never everything a shell line can do.
 const ISOLATION_DETAIL =
-  'The arms read a git-archive tree with no .git and no backlog, audits, notes, research or earlier reports. product-arm is Read/Grep/Glob only and a PreToolUse guard denies it any path outside the tree. ' +
+  'The arms read a git-archive tree with no .git and no backlog, audits, notes, research or earlier reports. product-arm is Read/Grep/Glob only and a PreToolUse guard denies it any path outside the check directories. ' +
   'omitClaudeMd: true withholds the project\'s CLAUDE.md from both arm agents (documented for subagents, not witnessed for plugin agents). Not withheld: auto-memory and the session\'s own user messages, if Claude Code passes them to workflow agents. ' +
-  'The live arm needs Bash: its file tools are guarded and destructive docker verbs and git are denied, but a shell line cannot be path-checked, so its reads are instruction-governed.'
+  'The live arm needs Bash. Its file tools are guarded, and the hook denies the destructive container, service and git commands it can recognise in a shell line, but that is a seatbelt, not a jail: a shell line cannot be fully parsed, so its reads and anything the denylist misses are instruction-governed.'
 
 const cleanup = async () => {
   const c = await callAs('stage',
-    `Clean up after the product check in ${P.dir}: if live/cleanup.sh exists, run \`bash ${P.dir}/live/cleanup.sh\` (it stops only the server this check started and drops only its database); then \`rm -rf ${P.dir}/tree\`; then \`sweap-product-check mark ${P.dir} cleaned\`. Keep report.md, status.json, notes.json and everything else under live/. Return one line saying what was done.`,
+    `Clean up after the product check in ${P.dir}: run \`sweap-product-check sweep ${P.dir}\` (it stops only the processes this check recorded and that are still the same command, drops only the databases it recorded, deletes the tree and marks the directory cleaned; report.md, status.json, notes.json and live/ stay). Return its output.`,
     { label: 'cleanup', phase: 'Cleanup', effort: 'low' })
   if (!c.ok) log(`cleanup did not finish (${c.why}); the next check's preflight sweeps it`)
   return c
 }
 
 // A project with no product surface: one line, not red.
+// The bundle crosses one agent as text, so it carries a digest of itself: unpack
+// recomputes it and refuses a copy that dropped a note or cut the report.
 const writeAndFinish = async (bundle, label) => {
+  const text = JSON.stringify(bundle)
   const w = await callAs('stage',
-    `Write the product check's results to its state directory. Use the Write tool to create ${P.dir}/bundle.json with EXACTLY the JSON below, byte for byte (do not reformat, summarise or fix it), then run \`sweap-product-check unpack ${P.dir}\` and return its last line.\n\n${JSON.stringify(bundle)}`,
+    `Write the product check's results to its state directory. Use the Write tool to create ${P.dir}/bundle.json with EXACTLY the JSON below, byte for byte (do not reformat, summarise or fix it), then run \`sweap-product-check unpack ${P.dir} ${digestOf(text)}\` and return its last line. If unpack says the digest does not match, write the file again from the JSON below and rerun it once.\n\n${text}`,
     { label, phase: 'Report', effort: 'low' }
   )
   return w
@@ -564,15 +646,18 @@ const writeAndFinish = async (bundle, label) => {
 if (P.surface === 'none') {
   const live = { status: 'skipped', kind: 'no-surface', reason: oneLine(P.surface_reason, 160) || 'no product surface' }
   const stats = armStats({ A: { skipped: true }, B: { skipped: true }, C: { skipped: true } }, [])
+  // A "none" verdict carries the last ledger unchanged: one wrong call must not
+  // make the next check mint fresh keys for every problem already filed.
+  const kept = buildLedger({ failed: 'no surface checked', problems: [], earlier: [] }, prev)
   const report = renderReport({
-    milestone: M, date: P.date, sha: P.sha, roles: [], tasks: 0, pairs: 0, live, isolation: ISOLATION, isolationDetail: ISOLATION_DETAIL, stats,
-    counts: stateCounts([], []), open: [], closed: prev.closed || [], notes: [], diffFailed: '', prevSha: prev.sha, status: 'no-surface', surfaceNone: true,
+    milestone: M, date: P.date, sha: P.sha, roles: [], tasks: 0, pairs: 0, live, isolation: 'no arms ran', isolationDetail: ISOLATION_DETAIL, stats,
+    counts: stateCounts([], []), open: kept.open, closed: kept.closed, notes: [], diffFailed: '', prevSha: prev.sha, status: 'no-surface', surfaceNone: true,
     problems: [], earlier: [], minors: [], notRunnable: [], cut: [], refusedTasks: [], lostArms: [], falseClaims: [], mergeDropped: [], unverified: [],
   })
-  const status = { milestone: M, sha: P.sha, sha7, date: P.date, finished: true, status: 'no-surface', live: live.status, live_kind: live.kind, live_reason: live.reason, report_name: `${M}-${P.date}.md`, audit_expected: A.launched_by !== 'hand', final: !!P.final, notify: null, landed_pr: null, counts: stateCounts([], []), notes: 0 }
-  await writeAndFinish({ status, report, notes: [], tasks_md: '' }, 'write')
+  const status = { milestone: M, sha: P.sha, sha7, date: P.date, finished: true, status: 'no-surface', live: live.status, live_kind: live.kind, live_reason: live.reason, report_name: `${M}-${P.date}.md`, audit_expected: A.launched_by !== 'hand', final: !!P.final, notify: null, landed_pr: null, counts: stateCounts([], []), notes: 0, tasks_blob: P.tasks_blob || '' }
+  const w = await writeAndFinish({ status, report, notes: [], tasks_md: '' }, 'write')
   await cleanup()
-  return { status: 'no-surface', milestone: M, sha: P.sha, state_dir: P.dir, report_path: `${P.dir}/report.md`, live: live.status, reason: live.reason }
+  return { status: 'no-surface', milestone: M, sha: P.sha, state_dir: P.dir, report_path: `${P.dir}/report.md`, live: live.status, reason: live.reason, written: w.ok, report }
 }
 
 // ---------------------------------------------------------------------------
@@ -603,7 +688,7 @@ const TASKS = {
 }
 const tasksOut = await callAs('stage',
   `Build the task list for the product check of milestone ${M} at ${P.sha}. The arms' tree is ${P.tree}; the primary checkout is ${P.primary}.\n\n` +
-    `- The saved core: the newest tasks.md in "${STATE_ROOT}/${P.repo}/product-checks" (any finished check's directory), else ${P.primary}/${P.backlog_dir}product-checks/tasks.md on ${P.default_branch}. Keep each saved task and its id. Prune a saved task whose start screen or route no longer exists in the tree, and list it in pruned. Never re-add a goal listed under its "## Dropped".\n` +
+    `- The saved core: ${P.primary}/${P.backlog_dir}product-checks/tasks.md on ${P.default_branch} (\`git -C ${P.primary} show origin/${P.default_branch}:${P.backlog_dir}product-checks/tasks.md\`): it is the human's copy and their edits win. Only when the newest tasks.md in "${STATE_ROOT}/${P.repo}/product-checks" belongs to a check whose status.json has no landed_pr (its PR never opened) and is newer, start from that one instead, keeping the human's copy's Dropped goals. Keep each saved task and its id. Prune a saved task whose start screen or route no longer exists in the tree, and list it in pruned. Never re-add a dropped goal: ${(P.prev.dropped_goals || []).length ? (P.prev.dropped_goals || []).map((g) => JSON.stringify(oneLine(g, 120))).join(', ') : '(none)'}.\n` +
     `- No saved core (first_run true): draft one. Find the roles in the tree's code (permission checks, role enums) and docs${A.roles.length ? `, and keep only these roles the human picked: ${A.roles.join(', ')}` : ''}. Derive the top tasks per role from the product docs (${P.docs || 'README and docs/'}) and the milestone NAMES that \`sweap-product-check milestones\` prints (names only, never the text under them). One shared list: each task names every role that does it.\n` +
     `- Fresh extras: for what this milestone added, read only the list of changed route and screen files (\`git -C ${P.primary} diff --name-only ${prev.sha || `${P.sha}~1`} ${P.sha}\`) and the tree; add a task for each new thing a user can now do that no task covers (source "extra").\n` +
     `- The coverage rule is fixed, general method, the same for every project: a session's life (arrive, leave, hand the machine to a colleague) and each main object's life (create, find, change, undo or remove).\n` +
@@ -667,8 +752,8 @@ const methodIntro = `The methods are fixed, general usability method (cognitive 
 const LIVE_DIR = `${P.dir}/live`
 const METHOD_C =
   `C. LIVE TASK TEST on a throwaway local copy. The tree is ${P.tree}; your log, screenshots and scripts go under ${LIVE_DIR}. The project's harness, as preflight found it:\n${P.live.harness}\n\n` +
-  `- CONTINUE, NEVER REDO: if ${LIVE_DIR}/arm-c.log exists, an earlier attempt of this same check died. Run \`bash ${LIVE_DIR}/cleanup.sh\` first if it exists, then set up again and continue after the last task the log marks finished.\n` +
-  `- SET UP: read the attempt suffix from the shell (\`date +%s\`) and use it in every database name and mail address you create (pc_${M.toLowerCase().replace(/[^a-z0-9]/g, '')}_${sha7}_<suffix>). Install dependencies in the tree. Create the per-run database with the project's own script. As you create each resource, APPEND the exact command that removes it to ${LIVE_DIR}/cleanup.sh (kill <pid> for the server you start, the project's drop command for the database you create) — the next preflight runs that file if you die. Start the app the way the e2e config's webServer does, on port ${P.live.port || '<a free port outside the harness range>'} (strict: a busy port fails instead of moving), with the e2e config's fakes and rate limits off, under \`caffeinate -i\` on macOS, in the background with an explicit timeout (\`timeout 7200\` or the Bash tool's longest background timeout) and its pid written to ${LIVE_DIR}/server.pid.\n` +
+  `- CONTINUE, NEVER REDO: if ${LIVE_DIR}/arm-c.log exists, an earlier attempt of this same check died. Run \`sweap-product-check sweep ${P.dir} --keep-tree\` first (it stops what that attempt recorded and drops its database), then set up again and continue after the last task the log marks finished.\n` +
+  `- SET UP: read the attempt suffix from the shell (\`date +%s\`) and use it in every database name and mail address you create (pc_${M.toLowerCase().replace(/[^a-z0-9]/g, '')}_${sha7}_<suffix>). Install dependencies in the tree (the tree has no .git: a project script that calls git fails here, which is an environment limit to report, never a product finding). Create the per-run database with the project's own script. RECORD EVERY RESOURCE the moment you create it, so a later sweep can remove exactly that and nothing else: \`sweap-product-check record ${P.dir} drop <absolute dir to run it from> <the project's drop command with the full database name>\` for the database, and \`sweap-product-check record ${P.dir} pid <pid> <a word from the server's command line>\` for the server you start. Start the app the way the e2e config's webServer does, on port ${P.live.port || '<a free port outside the harness range>'} (strict: a busy port fails instead of moving), with the e2e config's fakes and rate limits off, under \`caffeinate -i\` on macOS, in the background with an explicit timeout (\`timeout 7200\` or the Bash tool's longest background timeout).\n` +
   `- CANARY before any task: the sign-in page is served; one sign-up completes; one mail is read from the mail catcher (null only when the product sends no mail). A canary that fails means the environment is broken: stop, report it in canary, and report no product findings from it.\n` +
   `- LIVENESS before each task: the server answers, the database is reachable, the mail catcher answers. A dead server you started: restart it once and log it. A shared service down: stop, set stopped_early {at_task, why}, and never record a task as a product failure when the probe failed.\n` +
   `- DRIVE with one small Playwright script per task step, headless Chromium from the project's installed @playwright/test. Cookies per user; log console errors and HTTP responses of 400 or above. Read codes and invitations from the mail catcher, filtered by this attempt's addresses; delete nothing from it.\n` +
@@ -677,7 +762,7 @@ const METHOD_C =
   `- BUDGET: every task once at desktop width, every role at least once, the first five tasks again at 390 px. When time runs short, cut from the end of the list and list the cut task ids.\n` +
   `- LOG as you go: append one line per finished task and every finding to ${LIVE_DIR}/arm-c.log, so a later attempt can continue.\n` +
   `- Count pairs_total as the role-task pairs in the list (${pairs}) and pairs_run as those you ran.\n` +
-  `- DO NOT CLEAN UP the server or the database: the Cleanup stage runs ${LIVE_DIR}/cleanup.sh after the report.`
+  `- DO NOT CLEAN UP the server or the database: the Cleanup stage runs \`sweap-product-check sweep\` after the report.`
 
 const ARMS = [
   { key: 'A', role: 'arm', prompt: `${methodIntro}${METHOD_A}\n\n${FINDING_RULES}`, schema: ARM_OUT },
@@ -742,6 +827,10 @@ if (lostArms.length) log(`arm(s) ${lostArms.join(', ')} returned nothing: the re
 // The pair count is the script's, from the task list, never the arm's own total.
 const live = liveStatus(P.live.ok ? { ok: true } : { ok: false, kind: P.live.kind, reason: P.live.reason }, arms.C.out ? { ...arms.C.out, pairs_total: pairs } : null)
 log(`live arm: ${live.status}${live.reason ? ` (${live.reason})` : ''}`)
+// What a broken environment produced is listed, never merged or filed.
+const liveKept = keepLiveFindings(arms.C.findings, live, arms.C.out || null, tasks.map((t) => t.id))
+if (arms.C.findings) arms.C.findings = liveKept.kept
+if (liveKept.dropped.length) log(`${liveKept.dropped.length} live finding(s) set aside: the environment, not the product, failed`)
 
 // ---------------------------------------------------------------------------
 phase('Merge')
@@ -806,22 +895,31 @@ if (prev.sha && (mc.problems.length || prev.open.length)) {
     { label: 'diff', phase: 'Diff', schema: DIFF, effort: 'high' })
   if (d.ok) diff = d.value
 } else if (prev.sha) diff = { prev_entries_read: 0, problems: [], prev: [] }   // nothing to compare on either side
-const D = applyDiff(mc.problems, prev, diff, sha7)
+const D = applyDiff(mc.problems, prev, diff, sha7, M)
 if (D.failed) log(`⚠ diff failed: ${D.failed} — nothing is filed this run and the last check's open findings are carried unchanged`)
 
 // ---------------------------------------------------------------------------
 phase('Report')
-// Dedupe against the milestone audit on the same commit: a problem the audit
-// already holds is reported, never filed twice.
+// HOLDS. A problem the milestone audit already holds (same root cause), or one
+// the human already called deliberate (a line under "## Deliberate choices" in the
+// surface contract), is reported, never filed; the hold goes into the ledger, so
+// the next milestone's check does not file it either.
 const candidates = D.problems.filter((p) => fileAction(p, { live: live.status, diffFailed: !!D.failed, inAudit: new Set() }).action !== 'none')
 let inAudit = new Set()
-if (candidates.length && (A.audit_findings.length || A.launched_by !== 'hand')) {
-  const DUP = { type: 'object', required: ['duplicates'], properties: { duplicates: { type: 'array', items: { type: 'object', required: ['key', 'audit'], properties: { key: { type: 'string' }, audit: { type: 'string' } } } } } }
+const deliberate = Array.isArray(P.deliberate) ? P.deliberate.map((l) => oneLine(l, 300)).filter(Boolean) : []
+if (candidates.length && (A.audit_findings.length || A.launched_by !== 'hand' || deliberate.length)) {
+  const DUP = { type: 'object', required: ['duplicates'], properties: { duplicates: { type: 'array', items: { type: 'object', required: ['key', 'held_by', 'match'], properties: { key: { type: 'string' }, held_by: { enum: ['audit', 'deliberate'] }, match: { type: 'string', description: 'the audit finding or the contract line it matches' } } } } } }
   const dd = await callAs('stage',
-    `Which of these product-check problems does the milestone audit of ${M} already hold (the same root cause)? The audit's confirmed findings: ${A.audit_findings.length ? A.audit_findings.map((f) => `${f.title} (${f.file})`).join('; ') : '(not passed)'}; also read ${P.primary}/${P.backlog_dir}audits/${M}.md if it exists on ${P.default_branch} or in an open PR (gh pr list --search "${M} audit"), including any ui axis. Return only true duplicates.\n\n` +
+    `For each product-check problem below, say whether it is already held elsewhere, and only when it truly is: held_by "audit" when the milestone audit of ${M} already holds the same root cause; held_by "deliberate" when a line of the surface contract's "Deliberate choices" names this exact behaviour as chosen. The audit's confirmed findings: ${A.audit_findings.length ? A.audit_findings.map((f) => `${f.title} (${f.file})`).join('; ') : '(not passed)'}; also read ${P.primary}/${P.backlog_dir}audits/${M}.md if it exists on ${P.default_branch} or in an open PR (gh pr list --search "${M} audit"), including any ui axis. The deliberate choices: ${deliberate.length ? deliberate.map((l) => JSON.stringify(l)).join('; ') : '(none)'}.\n\n` +
       candidates.map((p) => `${p.key} · ${p.title} · ${p.where}`).join('\n'),
     { label: 'dedupe', phase: 'Report', schema: DUP, effort: 'medium' })
-  if (dd.ok) inAudit = new Set(dd.value.duplicates.map((x) => x.key).filter((k) => candidates.some((p) => p.key === k)))
+  if (dd.ok) {
+    for (const x of dd.value.duplicates) {
+      const p = candidates.find((c) => c.key === x.key)
+      if (!p) continue
+      if (x.held_by === 'audit') { inAudit.add(p.key); p.hold = `audit ${M}` } else if (x.held_by === 'deliberate') p.hold = 'deliberate'
+    }
+  }
 }
 const ctx = { live: live.status, diffFailed: !!D.failed, inAudit }
 const reportName = `${M}-${P.date}.md`
@@ -840,22 +938,14 @@ for (const p of D.problems) {
 }
 for (const e of D.failed ? [] : D.earlier.filter((x) => x.state === 'fixed')) notes.push({ key: e.key, action: 'close', why: 'the code at the new commit shows the fix', evidence: e.diffEvidence, milestone: M, sha7, title: oneLine(e.title, 160) })
 
-const problemsOpen = D.problems.filter((p) => p.kind !== 'question')
-const open = D.failed
-  ? prev.open.map((o) => ({ key: o.key, severity: sevOf(o.severity), cls: o.cls || 'none', title: o.title, where: o.where }))
-  : [
-    ...problemsOpen.map((p) => ({ key: p.key, severity: p.severity, cls: p.cls, title: p.title, where: p.where })),
-    ...D.earlier.filter((e) => e.state === 'not-seen').map((e) => ({ key: e.key, severity: e.severity, cls: e.cls || 'none', title: e.title, where: e.where })),
-  ]
-const closed = D.failed
-  ? (prev.closed || [])
-  : [...(prev.closed || []), ...D.earlier.filter((e) => e.state === 'fixed').map((e) => ({ key: e.key, title: e.title }))].filter((c) => !D.problems.some((p) => p.key === c.key))
+const { open, closed } = buildLedger(D, prev)
 const counts = stateCounts(D.problems, D.earlier)
 const stats = armStats(arms, D.problems)
 const status = lostArms.length || live.status === 'partial' || live.status === 'degraded' ? 'partial' : 'report'
 const minors = allFindings.filter((f) => f.status === 'minor')
+const isolation = isolationOf(resolved, !!P.live.ok)
 const report = renderReport({
-  milestone: M, date: P.date, sha: P.sha, roles, tasks: tasks.length, pairs, live, isolation: ISOLATION, isolationDetail: ISOLATION_DETAIL, stats, counts,
+  milestone: M, date: P.date, sha: P.sha, roles, tasks: tasks.length, pairs, live, isolation, isolationDetail: ISOLATION_DETAIL, stats, counts, liveDropped: liveKept.dropped,
   open, closed, notes, diffFailed: D.failed, prevSha: prev.sha, status, surfaceNone: false,
   problems: D.problems.map((p) => ({ ...p, note: p.filing !== 'none' ? p.filing : '' })), earlier: D.earlier, minors,
   notRunnable: (arms.C.out && arms.C.out.not_runnable) || [], cut: (arms.C.out && arms.C.out.tasks_cut) || [], refusedTasks: lint.refused, lostArms,
@@ -865,7 +955,7 @@ const notify = notifyText({ live, prevLive: { status: prev.live_status, kind: pr
 const statusJson = {
   milestone: M, sha: P.sha, sha7, date: P.date, finished: true, status, live: live.status, live_kind: live.kind, live_reason: live.reason,
   report_name: reportName, audit_expected: A.launched_by !== 'hand', final: !!P.final, notify, landed_pr: null, counts,
-  notes: notes.filter((n) => n.action !== 'none').length, cut: (arms.C.out && arms.C.out.tasks_cut) || [], arms: stats, isolation: ISOLATION,
+  notes: notes.filter((n) => n.action !== 'none').length, cut: (arms.C.out && arms.C.out.tasks_cut) || [], arms: stats, isolation, tasks_blob: P.tasks_blob || '',
 }
 const tasksMd = renderTasks(M, P.date, tasks, prev.dropped_goals || P.prev.dropped_goals || [])
 const written = await writeAndFinish({ status: statusJson, report, notes, tasks_md: tasksMd }, 'write')

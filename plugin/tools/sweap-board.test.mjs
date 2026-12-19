@@ -1641,7 +1641,7 @@ test("the file readers: a baseline is read the way audit-gate.sh reads it, and o
     rmSync(dir, { recursive: true });
   }
   const dir = fixture({ "roadmap/audits/F3.md": "---\nrange_head: --upload-pack=x\n---\n" });
-  assert.deepEqual(readRecords(dir, "roadmap/"), [{ milestone: "F3", rangeHead: null }]);
+  assert.deepEqual(readRecords(dir, "roadmap/"), [{ milestone: "F3", rangeHead: null, productCheck: null }]);
   rmSync(dir, { recursive: true });
 });
 
@@ -1844,7 +1844,7 @@ test("closing the server stops a running audit check, and the gate used is the v
 
 test("Overview: each audited milestone shows its product check, and an audited milestone with none is 'missing', never a gate", () => {
   const items = [it("F1.1", "done"), it("F2.1", "done"), it("F3.1", "done"), it("F4.1", "todo")];
-  const records = [{ milestone: "F1", rangeHead: null }, { milestone: "F2", rangeHead: null }, { milestone: "F3", rangeHead: null }];
+  const records = [{ milestone: "F1", rangeHead: null, productCheck: "expected" }, { milestone: "F2", rangeHead: null, productCheck: "expected" }, { milestone: "F3", rangeHead: null, productCheck: "expected" }];
   const checks = new Map([
     ["F1", { milestone: "F1", finished: true, live: "ran", status: "report", path: "roadmap/product-checks/F1-2026-12-01.md" }],
     ["F2", { milestone: "F2", finished: true, live: "skipped", live_reason: "docker did not come up", status: "report" }],
@@ -1860,4 +1860,31 @@ test("Overview: each audited milestone shows its product check, and an audited m
   assert.match(overviewText(o), /product check: missing/);
   assert.equal(buildOverview({ items, records }).rows[0].check, null, "no checks passed: nothing claimed");
   assert.match(renderPage(), /<th>Product check<\/th>/);
+});
+
+test("R4/S7: a milestone audited before the product check existed is never 'missing'; an unfinished check never reads 'ran' (M27)", () => {
+  const items = [it("F1.1", "done"), it("F2.1", "done"), it("F3.1", "done")];
+  const old = [{ milestone: "F1", rangeHead: null, productCheck: null }, { milestone: "F2", rangeHead: null, productCheck: null }];
+  const o = buildOverview({ items, records: [...old, { milestone: "F3", rangeHead: null, productCheck: "expected" }], checks: new Map([["F2", { milestone: "F2", finished: false }]]) });
+  const row = (id) => o.rows.find((r) => r.id === id);
+  assert.equal(row("F1").check, null, "an unstamped record owes no check");
+  assert.equal(row("F2").check.word, "not finished", "a check on record is shown, and unfinished is not ran");
+  assert.equal(row("F2").check.state, "unfinished");
+  assert.equal(row("F3").check.word, "missing");
+  const w = o.warnings.filter((x) => /no product check ran/.test(x));
+  assert.equal(w.length, 1);
+  assert.doesNotMatch(w[0], /F1|F2/);
+});
+
+test("the audit record stamps product_check: expected, and readRecords reads it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sweap-rec-"));
+  try {
+    mkdirSync(join(dir, "roadmap", "audits"), { recursive: true });
+    writeFileSync(join(dir, "roadmap", "audits", "F1.md"), "---\nmilestone: F1\nrange_head: abcdef1\nproduct_check: expected\n---\n");
+    writeFileSync(join(dir, "roadmap", "audits", "F0.md"), "---\nmilestone: F0\nrange_head: abcdef0\n---\n");
+    const recs = readRecords(dir, "roadmap/");
+    assert.equal(recs.find((r) => r.milestone === "F1").productCheck, "expected");
+    assert.equal(recs.find((r) => r.milestone === "F0").productCheck, null);
+    assert.match(readFileSync(join(import.meta.dirname, "..", "workflows", "milestone-audit.js"), "utf8"), /'product_check: expected',/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

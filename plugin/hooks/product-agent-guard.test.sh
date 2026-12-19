@@ -17,6 +17,10 @@ mkdir -p "$CHK/tree/src" "$CHK/live" "$SWEAP_STATE_DIR/app/product-checks/F0-000
 echo x >"$CHK/tree/src/a.ts"
 echo secret >"$CHK/report.md"
 echo old >"$SWEAP_STATE_DIR/app/product-checks/F0-0000000/report.md"
+printf '{"milestone":"F1","finished":false}' >"$CHK/status.json"
+mkdir -p "$SWEAP_STATE_DIR/app/product-checks/F0-0000000/live"
+printf '{"milestone":"F0","finished": true}' >"$SWEAP_STATE_DIR/app/product-checks/F0-0000000/status.json"
+echo "C3 · critical · an old finding" >"$SWEAP_STATE_DIR/app/product-checks/F0-0000000/live/arm-c.log"
 echo roadmap >"$T/repo/roadmap/F1.1.md"
 # A symlink planted in the tree that points at the backlog.
 ln -s "$T/repo/roadmap" "$CHK/tree/escape"
@@ -51,6 +55,10 @@ run "$(ev product-arm Read "$(fp "$CHK/report.md")")"; check "arm may not Read t
 run "$(ev product-arm Read "$(fp "$SWEAP_STATE_DIR/app/product-checks/F0-0000000/report.md")")"; check "arm may not Read an earlier check's report" deny
 run "$(ev product-arm Read "$(fp "$CHK/tree/../report.md")")"; check "'..' out of the tree is folded and denied" deny
 run "$(ev product-arm Read "$(fp "$CHK/tree/escape/F1.1.md")")"; check "a symlink in the tree pointing at the backlog is followed and denied" deny
+run "$(ev product-arm Read "$(fp "$SWEAP_STATE_DIR/app/product-checks/F0-0000000/live/arm-c.log")")"; check "N1: an earlier (finished) check's live log is not readable" deny
+run "$(ev my-product-arm Read "$(fp "/etc/hosts")")"; check "N1: a third party's agent named *product-arm is not this hook's business" silent
+run "$(ev product-arm Grep "$(jq -cn --arg p "$CHK/tree" '{path:$p,pattern:"x",glob:"../../../**"}')")"; check "a Grep glob climbing with .. is denied" deny
+run "$(ev product-arm Glob "$(jq -cn --arg p "$CHK/tree" --arg q "{$T/repo/roadmap/*,x}" '{path:$p,pattern:$q}')")"; check "a Glob brace with an absolute alternative is denied" deny
 run "$(ev product-arm Grep "$(sp "$CHK/tree")")"; check "arm may Grep the tree" silent
 run "$(ev product-arm Grep '{"pattern":"TODO"}')"; check "Grep with no path (the primary checkout) is denied" deny
 run "$(ev product-arm Glob '{"pattern":"**/*.md"}')"; check "Glob with no path is denied" deny
@@ -70,6 +78,18 @@ for c in "docker stop pg" "docker compose down" "docker-compose rm -f" "docker s
          "cd tree && docker compose down -v" "FOO=1 docker kill pg" "caffeinate -i docker stop pg" "/usr/local/bin/docker rm x" \
          "timeout 60 docker compose stop" "echo hi; docker container prune -f"; do
   run "$(bash_ev product-live "$c")"; check "live denied: $c" deny
+done
+# S8: the forms the hostile review got past the first version.
+for c in 'bash -c "docker compose down"' 'sh -c "docker stop pg"' '$(docker compose down)' '`docker stop pg`' '"docker" compose down' '\docker stop pg' \
+         'eval docker stop pg' 'podman-compose down' 'colima stop' 'brew services stop postgresql' \
+         'kill $(lsof -ti :5432)' 'kill -9 $(pgrep postgres)' '/usr/bin/env git log' 'xcrun git log' '"git" log' 'find . -name x -exec git log \;' \
+         'pushd /Users' "cd ../../../../repo" 'env -i docker compose down' 'nohup docker compose down &' 'osascript -e "quit app \"Docker\""' \
+         'docker   compose down' "$(printf 'docker\tcompose down')" 'docker compose -f e2e.yml down -v' 'kill $PID' 'orb stop' 'limactl stop default'; do
+  run "$(bash_ev product-live "$c")"; check "S8 live denied: $c" deny
+done
+for c in "docker exec pg psql -c 'update users set x=1 where id=0'" "docker compose run --rm migrate" "docker logs app 2>&1 | tail" "command -v git" \
+         "docker compose exec db psql -c 'select status from jobs where status = paused'" "docker ps --filter status=paused" "pnpm exec playwright test --update-snapshots" "kill -TERM 4242"; do
+  run "$(bash_ev product-live "$c")"; check "S8 live allowed: $c" silent
 done
 for c in "git log --oneline" "cd /tmp && git -C $T/repo show HEAD:roadmap/F1.1.md" "pkill node" "killall node"; do
   run "$(bash_ev product-live "$c")"; check "live denied: $c" deny

@@ -5,7 +5,12 @@
 // nor the note dedupe depends on an agent remembering a rule.
 //
 //   sweap-product-check milestones          milestone ids and names only (the Tasks stage reads no more)
-//   sweap-product-check unpack <dir>        bundle.json -> report.md, status.json, notes.json, tasks.md; notifies
+//   sweap-product-check begin <dir> <M> <sha> <audit_expected> [--recheck]
+//                                           claim a check (exit 4 while another attempt runs)
+//   sweap-product-check record <dir> pid|drop ...   the live arm records what it creates
+//   sweap-product-check sweep <dir> | sweep-all <state> --except <dir>
+//                                           stop recorded pids that are still theirs, run drops once, delete trees
+//   sweap-product-check unpack <dir> <digest>  bundle.json -> report.md, status.json, notes.json, tasks.md; notifies
 //   sweap-product-check mark <dir> cleaned  record that Cleanup ran
 //   sweap-product-check pending             finished checks of this repo with no PR yet (JSON lines)
 //   sweap-product-check land <dir>          after the milestone's audit record is on the default branch:
@@ -17,13 +22,14 @@
 // The state directory is ${SWEAP_STATE_DIR:-$HOME/.local/state/sweap}/<repo>/product-checks/<M>-<sha7>/,
 // where <repo> is the basename of the primary checkout. It outlives the session
 // and the scratchpad; the committed report is the record.
-import { readFileSync, writeFileSync, existsSync, readdirSync, mkdtempSync, mkdirSync, copyFileSync, rmSync, unlinkSync } from "node:fs";
+import { readFileSync, writeFileSync, appendFileSync, existsSync, readdirSync, mkdtempSync, mkdirSync, copyFileSync, rmSync, unlinkSync } from "node:fs";
 import { join, dirname, basename, resolve } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readConfig, parseFrontmatter, readMilestoneIndex, loadDiscovered, loadDiscoveredArchive, writeDiscovered, archiveDiscovered } from "./sweap-board.lib.mjs";
-import { shortName } from "./sweap-board.overview.mjs";
+import { shortName, checkWord } from "./sweap-board.overview.mjs";
+export { checkWord };
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const stateRoot = (env = process.env) => env.SWEAP_STATE_DIR || join(env.HOME || homedir(), ".local", "state", "sweap");
@@ -37,6 +43,7 @@ export const stateRoot = (env = process.env) => env.SWEAP_STATE_DIR || join(env.
 // an open product-check PR is already on its way. A note is closed only by a
 // `close` action, which the workflow emits only when the code at the new commit
 // shows the fix.
+const normTitle = (t) => String(t || "").toLowerCase().replace(/^is this deliberate\?\s*/, "").replace(/[^a-z0-9]+/g, " ").trim();
 export function planNoteOps({ open = [], archived = [], openPrKeys = [] }, actions = [], { date = "", sha7 = "" } = {}) {
   const openBy = new Map(open.filter((n) => n.productCheckKey).map((n) => [n.productCheckKey, n]));
   const archBy = new Map();
@@ -67,6 +74,11 @@ export function planNoteOps({ open = [], archived = [], openPrKeys = [] }, actio
       ops.push({ op: "skip", key: a.key, why: how });
       continue;
     }
+    // Last line of defence when a key could not be carried (a diff that failed,
+    // a ledger read wrong): an open product-check note with the same title is the
+    // same problem, so it is updated, not doubled.
+    const twin = open.find((x) => x.productCheckKey && normTitle(x.title) === normTitle(a.title));
+    if (twin) { ops.push({ op: "update", key: a.key, file: twin.file, line: `- ${date} ${sha7}: seen again (as ${a.key}). ${a.body}` }); continue; }
     ops.push({ op: "create", key: a.key, kind: a.action, title: a.title, why: a.body, milestone: a.milestone, from: `product-check ${a.milestone}@${a.sha7}`, review: a.action === "direction" });
   }
   return ops;
@@ -91,18 +103,6 @@ export function noteStats(archived = [], open = []) {
   s.rate = s.decided ? Math.round((s.not_useful / s.decided) * 100) : 0;
   s.warning = s.decided && s.rate > 10 ? `${s.not_useful} of ${s.decided} decided product-check notes (${s.rate}%) were dropped or parked: the filing rule is too loose for this project; say so in the run summary` : "";
   return s;
-}
-
-// The word for a milestone's product check, from its newest status. `null` = no check.
-export function checkWord(c) {
-  if (!c) return "missing";
-  if (!c.finished) return "not finished";
-  if (c.status === "no-surface" || c.live === "skipped" && c.live_kind === "no-surface") return "no product surface";
-  if (c.live === "ran") return c.status === "partial" ? "ran, an arm was lost" : "ran";
-  if (c.live === "partial") return "live partial";
-  if (c.live === "degraded") return "live degraded";
-  if (c.live === "skipped") return `live skipped${c.live_reason ? ` (${String(c.live_reason).slice(0, 80)})` : ""}`;
-  return "ran";
 }
 
 // --- reading -------------------------------------------------------------------
@@ -195,7 +195,14 @@ export function land(dir, { cwd = process.cwd(), now = Date.now(), log = () => {
     const report = readFileSync(join(dir, "report.md"), "utf8");
     if (existsSync(join(pcDir, name)) && readFileSync(join(pcDir, name), "utf8") !== report) name = name.replace(/\.md$/, `-${sha7}.md`);
     writeFileSync(join(pcDir, name), report);
-    if (existsSync(join(dir, "tasks.md"))) copyFileSync(join(dir, "tasks.md"), join(pcDir, "tasks.md"));
+    // THE HUMAN'S TASK LIST WINS. The check started from the committed tasks.md
+    // (its blob is in status.json); if that file changed on the default branch
+    // since, a human edited it, and this check's copy is not written over it.
+    if (existsSync(join(dir, "tasks.md"))) {
+      const now = tryRun("git", ["-C", primary, "rev-parse", `origin/${base}:${backlogDir}product-checks/tasks.md`]) || "";
+      if (now && now !== (st.tasks_blob || "")) log(`tasks.md changed on ${base} since this check read it: the human's copy is kept`);
+      else copyFileSync(join(dir, "tasks.md"), join(pcDir, "tasks.md"));
+    }
     const actions = readJson(join(dir, "notes.json")) || [];
     const ops = planNoteOps({ open: loadDiscovered(wt, backlogDir), archived: loadDiscoveredArchive(wt, backlogDir), openPrKeys }, actions, { date: st.date, sha7 });
     const done = applyNoteOps(wt, backlogDir, ops, now);
@@ -203,7 +210,11 @@ export function land(dir, { cwd = process.cwd(), now = Date.now(), log = () => {
     const n = done.filter((o) => o.op === "create").length;
     const title = `chore(backlog): product check ${M} — ${n} note(s)`;
     run("git", ["-C", wt, "-c", "user.useConfigOnly=false", "commit", "-q", "-m", title, "-m", `Report ${backlogDir}product-checks/${name}, commit ${st.sha}. Live arm: ${st.live}${st.live_reason ? ` (${st.live_reason})` : ""}.`]);
-    run("git", ["-C", wt, "push", "-q", "-u", "origin", branch]);
+    // A retry after a push whose PR never opened: the branch is this check's own,
+    // so overwrite what an earlier attempt pushed, but only that.
+    const remote = tryRun("git", ["-C", primary, "ls-remote", "--heads", "origin", branch]) || "";
+    const theirs = (remote.split(/\s+/)[0] || "").trim();
+    run("git", ["-C", wt, "push", "-q", "-u", ...(theirs ? [`--force-with-lease=${branch}:${theirs}`] : []), "origin", branch]);
     const body = [
       `Product check of ${M} at ${st.sha}: report \`${backlogDir}product-checks/${name}\`.`,
       "",
@@ -252,16 +263,26 @@ function notify(dir, st) {
   tryRun("bash", ["-c", '. "$1" 2>/dev/null && sweap_notify "$2" "$3" "$4"', "_", lib, join("/", repoOfDir(dir)), `product check ${st.milestone}`, st.notify]);
 }
 
-export function unpack(dir) {
+// The same digest as the workflow's digestOf (cyrb53 over the JSON text). A test
+// extracts the workflow's copy and checks the two agree.
+export const digestOf = (str) => {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) { const ch = str.charCodeAt(i); h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h2 >>> 0).toString(16).padStart(8, "0")}${(h1 >>> 0).toString(16).padStart(8, "0")}:${str.length}`;
+};
+
+// The bundle is the workflow's JSON.stringify output, copied by an agent. Parsing
+// and re-stringifying a verbatim copy gives the same text, so its digest must be
+// the one the workflow put in the agent's prompt; anything else was retyped.
+export function unpack(dir, digest) {
   const b = readJson(join(dir, "bundle.json"));
   if (!b || typeof b !== "object" || !b.status || typeof b.report !== "string") throw Object.assign(new Error(`${dir}/bundle.json is missing or not the bundle the workflow wrote`), { code: 2 });
+  if (!digest) throw Object.assign(new Error("unpack needs the digest the workflow gave: sweap-product-check unpack <dir> <digest>"), { code: 2 });
+  const got = digestOf(JSON.stringify(b));
+  if (got !== digest) throw Object.assign(new Error(`bundle.json does not match the digest the workflow gave (${got}, wanted ${digest}): it was not copied verbatim; write it again`), { code: 2 });
   const st = b.status;
-  // The counts in status.json and the report frontmatter come from the same
-  // script; a mismatch means the bundle was retyped, not copied.
-  const fm = parseFrontmatter(b.report).fm || {};
-  for (const k of ["introduced", "regressed", "fixed", "questions"]) {
-    if (st.counts && fm[k] !== undefined && String(st.counts[k]) !== String(fm[k])) throw Object.assign(new Error(`bundle.json was not copied verbatim: status counts.${k}=${st.counts[k]} but the report says ${fm[k]}`), { code: 2 });
-  }
   writeFileSync(join(dir, "report.md"), b.report);
   writeFileSync(join(dir, "notes.json"), JSON.stringify(b.notes || [], null, 2) + "\n");
   if (b.tasks_md) writeFileSync(join(dir, "tasks.md"), b.tasks_md);
@@ -270,6 +291,86 @@ export function unpack(dir) {
   unlinkSync(join(dir, "bundle.json"));
   notify(dir, st);
   return join(dir, "report.md");
+}
+
+// --- the live arm's resources, and the sweep ------------------------------------
+// The live arm records each thing it creates, the moment it creates it:
+//   pid <pid> <a word from its command line>
+//   drop <absolute dir> <the project's drop command>
+// A sweep stops a recorded pid only while `ps` still shows that word in its
+// command line (a reused pid is someone else's), runs each drop once, deletes the
+// tree, and marks the directory cleaned, so nothing is ever replayed.
+const RUNNING_FOR_MS = 3 * 3600 * 1000;
+export function recordResource(dir, kind, rest) {
+  mkdirSync(join(dir, "live"), { recursive: true });
+  if (kind === "pid") {
+    const [pid, ...word] = rest;
+    if (!/^\d+$/.test(String(pid)) || !word.join(" ").trim()) throw Object.assign(new Error("record <dir> pid <pid> <a word from its command line>"), { code: 2 });
+    appendFileSync(join(dir, "live", "resources"), `pid ${pid} ${word.join(" ").trim()}\n`);
+  } else if (kind === "drop") {
+    const [cwd, ...cmd] = rest;
+    if (!cwd || !cwd.startsWith("/") || !cmd.join(" ").trim()) throw Object.assign(new Error("record <dir> drop <absolute dir> <command>"), { code: 2 });
+    appendFileSync(join(dir, "live", "resources"), `drop ${cwd} ${cmd.join(" ").trim()}\n`);
+  } else throw Object.assign(new Error("record <dir> pid|drop ..."), { code: 2 });
+}
+const psCommand = (pid) => tryRun("ps", ["-p", String(pid), "-o", "command="]);
+export function sweep(dir, { keepTree = false, ps = psCommand, kill = (pid) => process.kill(pid, "SIGTERM"), sh = (cwd, cmd) => run("bash", ["-c", cmd], { cwd }) } = {}) {
+  const out = [];
+  let lines = [];
+  try { lines = readFileSync(join(dir, "live", "resources"), "utf8").split("\n").filter(Boolean); } catch { /* none recorded */ }
+  const done = new Set();
+  try { for (const l of readFileSync(join(dir, "live", "resources.done"), "utf8").split("\n")) if (l) done.add(l); } catch { /* none */ }
+  for (const l of lines) {
+    if (done.has(l)) continue;
+    const m = l.match(/^pid (\d+) (.+)$/), d = l.match(/^drop (\/\S*) (.+)$/);
+    if (m) {
+      const cmd = ps(Number(m[1]));
+      if (cmd && cmd.includes(m[2])) { try { kill(Number(m[1])); out.push(`stopped pid ${m[1]}`); } catch (e) { out.push(`could not stop pid ${m[1]}: ${e.message}`); } }
+      else out.push(`pid ${m[1]} is gone or is another program now: left alone`);
+    } else if (d) {
+      if (!existsSync(d[1])) { out.push(`not dropped (its directory is gone): ${d[2]}`); continue; }
+      try { sh(d[1], d[2]); out.push(`dropped: ${d[2]}`); } catch (e) { out.push(`drop failed: ${d[2]}: ${String(e.message).split("\n")[0]}`); continue; }
+    } else { out.push(`ignored a line it does not know: ${l}`); continue; }
+    appendFileSync(join(dir, "live", "resources.done"), l + "\n");
+  }
+  if (!keepTree) {
+    rmSync(join(dir, "tree"), { recursive: true, force: true });
+    const st = readJson(join(dir, "status.json")) || {};
+    writeFileSync(join(dir, "status.json"), JSON.stringify({ ...st, cleaned: true }, null, 2) + "\n");
+    out.push(`removed ${join(dir, "tree")}`);
+  }
+  return out;
+}
+// A check that has not finished and started under 3 hours ago may still be
+// running (the longest measured check took 50 minutes): it is left alone.
+const alive = (st, now) => st && !st.finished && st.started && now - Date.parse(st.started) < RUNNING_FOR_MS;
+export function sweepAll(root, { except = "", now = Date.now(), ...opts } = {}) {
+  const out = [];
+  let dirs = [];
+  try { dirs = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return out; }
+  for (const d of dirs.sort()) {
+    const dir = join(root, d);
+    if (resolve(dir) === resolve(except || "/nonexistent")) continue;
+    const st = readJson(join(dir, "status.json"));
+    if (st && st.cleaned) continue;
+    if (alive(st, now)) { out.push(`${d}: still running (started ${st.started}), left alone`); continue; }
+    for (const l of sweep(dir, opts)) out.push(`${d}: ${l}`);
+  }
+  return out;
+}
+// Claim (milestone, sha) for this attempt. Exit 4 when another attempt of the same
+// check is under way, so a fresh launch never tears down a live one.
+export function begin(dir, { milestone, sha, auditExpected, recheck = false, now = Date.now(), ...opts } = {}) {
+  const st = readJson(join(dir, "status.json"));
+  if (alive(st, now)) throw Object.assign(new Error(`a check of ${st.milestone} at ${String(st.sha).slice(0, 7)} started ${st.started} and has not finished`), { code: 4 });
+  if (st && st.finished && !recheck) throw Object.assign(new Error(`${dir} already holds a finished check; pass --recheck to run it again`), { code: 5 });
+  const out = st ? sweep(dir, opts) : [];
+  if (recheck) for (const f of ["report.md", "notes.json", "tasks.md", "bundle.json"]) rmSync(join(dir, f), { force: true });
+  rmSync(join(dir, "live", "resources"), { force: true });
+  rmSync(join(dir, "live", "resources.done"), { force: true });
+  mkdirSync(join(dir, "live"), { recursive: true });
+  writeFileSync(join(dir, "status.json"), JSON.stringify({ milestone, sha, started: new Date(now).toISOString(), finished: false, audit_expected: auditExpected }, null, 2) + "\n");
+  return out;
 }
 
 async function main(argv) {
@@ -281,7 +382,20 @@ async function main(argv) {
       for (const m of readMilestoneIndex(cwd, backlogFile)) console.log(`${m.id} — ${shortName(m.goal, m.id)}`);
       return 0;
     }
-    case "unpack": console.log(`written ${unpack(rest[0])}`); return 0;
+    case "unpack": console.log(`written ${unpack(rest[0], rest[1])}`); return 0;
+    case "record": recordResource(rest[0], rest[1], rest.slice(2)); return 0;
+    case "sweep": for (const l of sweep(rest[0], { keepTree: rest.includes("--keep-tree") })) console.log(l); return 0;
+    case "sweep-all": {
+      const i = rest.indexOf("--except");
+      for (const l of sweepAll(rest[0], { except: i >= 0 ? rest[i + 1] : "" })) console.log(l);
+      return 0;
+    }
+    case "begin": {
+      const [dir, milestone, sha, expected] = rest;
+      for (const l of begin(dir, { milestone, sha, auditExpected: expected === "true", recheck: rest.includes("--recheck") })) console.log(l);
+      console.log(`claimed ${dir}`);
+      return 0;
+    }
     case "mark": {
       const f = join(rest[0], "status.json");
       const st = readJson(f) || {};
@@ -333,7 +447,7 @@ async function main(argv) {
       return 0;
     }
     default:
-      process.stderr.write("usage: sweap-product-check milestones | unpack <dir> | mark <dir> cleaned | pending | land <dir> | latest [M] | status <M> | stats\n");
+      process.stderr.write("usage: sweap-product-check milestones | begin <dir> <M> <sha> <audit_expected> [--recheck] | record <dir> pid|drop ... | sweep <dir> [--keep-tree] | sweep-all <state> --except <dir> | unpack <dir> <digest> | mark <dir> cleaned | pending | land <dir> | latest [M] | status <M> | stats\n");
       return 2;
   }
 }

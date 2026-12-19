@@ -28,12 +28,12 @@ It never edits code and never writes or changes an item file. Fixes are items.
    completed one (`sweap-product-check milestones` lists them). Pin the commit:
    `git fetch origin && git rev-parse origin/<default>`.
 2. **Already checked?** The workflow returns `already-done` for a milestone and commit it has
-   a finished report for. To re-check the same commit, the human says so; then delete that
-   check's state directory first (the workflow's `whenToUse` names it).
+   a finished report for, in its state directory or committed. To check the same commit again,
+   the human says so, and you pass `recheck: true`.
 3. **Roles.** An argument naming roles keeps only those. Otherwise offer the roles in the code
    (AskUserQuestion, multi-select) and pass the picked ones; "all" passes none.
 4. Launch it, args as an object:
-   `Workflow({name: "sweap:product-check-workflow", args: {milestone: "<M>", sha: "<40 hex>", launched_by: "hand", roles: [...]}})`.
+   `Workflow({name: "sweap:product-check-workflow", args: {milestone: "<M>", sha: "<40 hex>", launched_by: "hand", roles: [...], recheck: false}})`.
    Say the run id. If the session or the run dies, **resume it by run id**
    (`resumeFromRunId`), never a fresh launch: a fresh one re-runs a 45-minute live arm and its
    preflight sweeps what the dead one left.
@@ -70,9 +70,12 @@ PRs. Then `sweap-merge watch <n>`.
 
 ## 4. Walk the questions now
 
-The human is here, so do what the kickoff would only list: take the open `direction` notes that
-carry `product_check_key:` and give each one of the four answers in `/sweap:roadmap` (fix now,
-a named future milestone, deliberate, drop), as ONE batched list. Their answers land through
+The notes exist on the default branch only once the land PR has merged: wait for
+`sweap-merge watch` to say merged, `git pull --ff-only`, then do what the kickoff would only
+list: take the open `direction` notes that carry `product_check_key:` and give each one of the
+four answers in `/sweap:roadmap` (fix now, a named future milestone, deliberate, drop), as ONE
+batched list. If the PR cannot merge yet (audit debt), say so and leave the walk to
+`/sweap:roadmap`. Their answers land through
 that command's PR, not this one's. A note nobody answers stays open and is listed at every
 kickoff until someone does.
 

@@ -882,6 +882,10 @@ const record = [
   // regimes' rows are never pooled as one.
   `refute_seats: ${TUNING.seats}`,
   `prove_effort: ${TUNING.effort.prove}`,
+  // Since 0.53.0 every milestone end also runs the product check. Stamped here so
+  // the board says "missing" only for milestones audited from then on, never for
+  // every milestone audited before the check existed. The gate reads none of it.
+  'product_check: expected',
   `workflow_run: <FILL:this run's workflow id>`,
   `journal_sha256: <FILL:shasum -a 256 <transcriptDir>/journal.jsonl>`,
   '---',

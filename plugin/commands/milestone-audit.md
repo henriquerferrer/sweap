@@ -244,8 +244,10 @@ runs unattended at every milestone end, here, and its method lives in the
    (`... <run id> <status>`), and say its status, live status and report path in
    the summary. A `stopped` one, or one that returns `written: false` (its
    report is only in the return value), is resumed once by run id; stopped
-   again, record the reason and move on. If its return carries `notify`, send that text as a
-   push notification when `notify` is `push`, else say it.
+   again, record the reason and move on. If its return carries `notify` (text:
+   two live arms in a row that did not run, or the last milestone's notes), say
+   it in the summary; the check already raised it as a desktop notification
+   when it wrote its report, so do not send it again.
 4. **Land its report after the record** — `sweap-product-check land
    <state_dir>` from the primary checkout once the record PR has merged, then
    `sweap-merge watch <n>`. `land` exits 3 while the record is not on the
