@@ -1121,7 +1121,7 @@ test("archiveDiscovered moves the note with its provenance appended; create-only
   assert.equal(readFileSync(join(dir, r.file), "utf8"), "---\ntitle: Gap\nkind: gap\ncreated: 2026-08-01T10:00:00.000Z\npromoted_to: F1.13\n---\n\nwhy\n");
   writeFileSync(join(dir, "roadmap/discovered/gap-abc123.md"), "---\ntitle: Gap\n---\n");
   assert.throws(() => archiveDiscovered(dir, "roadmap/", "gap-abc123.md", { promotedTo: "F1.14" }), /EEXIST/, "never clobbers a prior archive record");
-  assert.throws(() => archiveDiscovered(dir, "roadmap/", "gap-abc123.md", {}), /promotedTo or declined required/);
+  assert.throws(() => archiveDiscovered(dir, "roadmap/", "gap-abc123.md", {}), /promotedTo, declined or resolved required/);
   rmSync(dir, { recursive: true });
 });
 
@@ -1840,4 +1840,24 @@ test("closing the server stops a running audit check, and the gate used is the v
   await new Promise((r) => setTimeout(r, 200));
   assert.throws(() => process.kill(pid, 0), "no check outlives the board");
   rmSync(dir, { recursive: true });
+});
+
+test("Overview: each audited milestone shows its product check, and an audited milestone with none is 'missing', never a gate", () => {
+  const items = [it("F1.1", "done"), it("F2.1", "done"), it("F3.1", "done"), it("F4.1", "todo")];
+  const records = [{ milestone: "F1", rangeHead: null }, { milestone: "F2", rangeHead: null }, { milestone: "F3", rangeHead: null }];
+  const checks = new Map([
+    ["F1", { milestone: "F1", finished: true, live: "ran", status: "report", path: "roadmap/product-checks/F1-2026-12-01.md" }],
+    ["F2", { milestone: "F2", finished: true, live: "skipped", live_reason: "docker did not come up", status: "report" }],
+  ]);
+  const o = buildOverview({ items, records, checks });
+  const row = (id) => o.rows.find((r) => r.id === id);
+  assert.equal(row("F1").check.word, "ran");
+  assert.equal(row("F2").check.word, "live skipped (docker did not come up)");
+  assert.equal(row("F3").check.state, "missing");
+  assert.equal(row("F4").check, null, "a milestone with no audit record is not due a check");
+  assert.ok(o.warnings.some((w) => /F3: audited, but no product check ran/.test(w)));
+  assert.ok(o.warnings.some((w) => /F2: the product check's live skipped/.test(w)));
+  assert.match(overviewText(o), /product check: missing/);
+  assert.equal(buildOverview({ items, records }).rows[0].check, null, "no checks passed: nothing claimed");
+  assert.match(renderPage(), /<th>Product check<\/th>/);
 });

@@ -310,7 +310,11 @@ export function loadIdeas(projectDir, backlogDir) {
 // branches without the create-only write failing on the second.
 export const DISCOVERED_KINDS = ["gap", "direction"];
 
-export function writeDiscovered(projectDir, backlogDir, { title, kind, why = "", from = "", by = "", milestone = "", now }) {
+// `extra` adds flat frontmatter keys (the product check's `product_check_key:`
+// and `review: required`); a key that would shadow one of the six above, or a
+// value with a newline, is refused rather than written.
+const NOTE_KEYS = ["title", "kind", "discovered_from", "discovered_by", "milestone_hint", "created"];
+export function writeDiscovered(projectDir, backlogDir, { title, kind, why = "", from = "", by = "", milestone = "", now, extra = {} }) {
   const one = (s) => String(s || "").replace(/\s+/g, " ").trim();
   const t = one(title);
   let slug = slugify(t);
@@ -323,7 +327,11 @@ export function writeDiscovered(projectDir, backlogDir, { title, kind, why = "",
   const dir = join(projectDir, backlogDir, "discovered");
   mkdirSync(dir, { recursive: true });
   const file = `${slug}-${hex}.md`;
-  const content = `---\ntitle: ${t}\nkind: ${kind}\ndiscovered_from: ${one(from)}\ndiscovered_by: ${one(by)}\nmilestone_hint: ${one(milestone)}\ncreated: ${new Date(now).toISOString()}\n---\n\n${w}\n`;
+  const more = Object.entries(extra || {}).map(([k, v]) => {
+    if (!/^[a-z][a-z0-9_]*$/.test(k) || NOTE_KEYS.includes(k)) throw new Error(`extra key not allowed: ${k}`);
+    return `${k}: ${one(v)}\n`;
+  }).join("");
+  const content = `---\ntitle: ${t}\nkind: ${kind}\ndiscovered_from: ${one(from)}\ndiscovered_by: ${one(by)}\nmilestone_hint: ${one(milestone)}\ncreated: ${new Date(now).toISOString()}\n${more}---\n\n${w}\n`;
   writeFileSync(join(dir, file), content, { flag: "wx" });
   return { file: join(backlogDir, "discovered", file) };
 }
@@ -338,9 +346,24 @@ export function loadDiscovered(projectDir, backlogDir) {
       try { ({ fm, body } = parseFrontmatter(readFileSync(join(dir, f), "utf8"))); } catch { /* unreadable: fall through */ }
       const g = (k) => (fm && fm[k]) || null;
       const kind = DISCOVERED_KINDS.includes(g("kind")) ? g("kind") : "unknown";
-      return { file: f, title: g("title") || f.replace(/\.md$/, ""), kind, from: g("discovered_from"), by: g("discovered_by"), milestoneHint: g("milestone_hint"), created: g("created"), why: String(body || "").trim() };
+      return { file: f, title: g("title") || f.replace(/\.md$/, ""), kind, from: g("discovered_from"), by: g("discovered_by"), milestoneHint: g("milestone_hint"), created: g("created"), why: String(body || "").trim(), productCheckKey: g("product_check_key"), review: g("review") };
     })
     .sort((a, b) => String(b.created || "").localeCompare(String(a.created || "")) || a.file.localeCompare(b.file));
+}
+
+// The archived notes, with how each one ended: what the product check reads to
+// tell a decided note (dropped, deliberate, parked) from an open one, and what
+// the kickoff reads for the promote rate of product-check notes.
+export function loadDiscoveredArchive(projectDir, backlogDir) {
+  const dir = join(projectDir, backlogDir, "discovered", "archive");
+  let files;
+  try { files = readdirSync(dir).filter((f) => f.endsWith(".md")); } catch { return []; }
+  return files.map((f) => {
+    let fm = null;
+    try { ({ fm } = parseFrontmatter(readFileSync(join(dir, f), "utf8"))); } catch { /* unreadable */ }
+    const g = (k) => (fm && fm[k]) || null;
+    return { file: f, title: g("title") || f, kind: g("kind"), productCheckKey: g("product_check_key"), promotedTo: g("promoted_to"), declined: g("declined"), resolved: g("resolved"), created: g("created") };
+  });
 }
 
 // Where a note promotes to: its explicit hint, else the milestone of the item
@@ -378,11 +401,14 @@ export function nextItemId(projectDir, backlogDir, milestone) {
 // Promotion provenance: the note moves to discovered/archive/ with the id it
 // became (or why it was declined) appended to its frontmatter. Create-only at
 // the destination, so a re-run after a rebase cannot clobber the record.
-export function archiveDiscovered(projectDir, backlogDir, file, { promotedTo = "", declined = "" } = {}) {
+// `resolved` closes a note whose problem the code now shows fixed (the product
+// check closes its own notes only on code evidence at a new commit).
+export function archiveDiscovered(projectDir, backlogDir, file, { promotedTo = "", declined = "", resolved = "" } = {}) {
   const name = basename(file);
   const src = join(projectDir, backlogDir, "discovered", name);
-  const key = promotedTo ? `promoted_to: ${String(promotedTo).trim()}` : declined ? `declined: ${String(declined).replace(/\s+/g, " ").trim()}` : null;
-  if (!key) throw new Error("promotedTo or declined required");
+  const flat = (v) => String(v).replace(/\s+/g, " ").trim();
+  const key = promotedTo ? `promoted_to: ${String(promotedTo).trim()}` : declined ? `declined: ${flat(declined)}` : resolved ? `resolved: ${flat(resolved)}` : null;
+  if (!key) throw new Error("promotedTo, declined or resolved required");
   const text = readFileSync(src, "utf8");
   const out = text.replace(/^---\n([\s\S]*?)\n---/, (_, fm) => `---\n${fm}\n${key}\n---`);
   const dir = join(projectDir, backlogDir, "discovered", "archive");
