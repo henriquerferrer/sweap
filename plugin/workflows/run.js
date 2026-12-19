@@ -154,9 +154,13 @@ const SCOPE = {
   type: 'object',
   required: ['frontier'],
   properties: {
-    frontier: { type: 'array', items: { type: 'object', required: ['id', 'followupOf'], properties: {
-      id: { type: 'string' }, followupOf: { type: ['string', 'null'], description: 'the followupOf value as printed, null when absent' }, reviewDimensions: { type: 'array', items: { type: 'string' } },
-      answeredQuestion: { type: ['string', 'null'] } } } },
+    // Every field the script reads is required: an optional one can be left out
+    // of a faithful-looking copy, and reviewDimensions decides the security
+    // review (a consumer run, 2026-11: 4 of 273 copies dropped it, and an item
+    // tagged security merged without a security review).
+    frontier: { type: 'array', items: { type: 'object', required: ['id', 'followupOf', 'reviewDimensions', 'answeredQuestion'], properties: {
+      id: { type: 'string' }, followupOf: { type: ['string', 'null'], description: 'the followupOf value as printed, null when absent' }, reviewDimensions: { type: 'array', items: { type: 'string' }, description: 'the reviewDimensions list as printed, [] when it is empty' },
+      answeredQuestion: { type: ['string', 'null'], description: 'the answeredQuestion value as printed, null when absent' } } } },
     malformed: { type: 'array', items: { type: 'string' }, description: 'the malformed list as printed (item files whose id and filename disagree)' },
     command_missing: { type: 'boolean', description: 'true when sweap-frontier is not on PATH or did not run; the frontier is then empty for that reason, not because nothing is runnable' },
   },
@@ -164,9 +168,10 @@ const SCOPE = {
 
 const IMPLEMENT = {
   type: 'object',
-  required: ['outcome', 'pr', 'branch', 'worktree', 'red_green', 'report'],
+  required: ['outcome', 'pr', 'branch', 'worktree', 'red_green', 'review_dimensions', 'report'],
   properties: {
     outcome: { enum: ['committed', 'blocked', 'failed'] },
+    review_dimensions: { type: 'array', items: { type: 'string' }, description: "the item file's review-dimensions list as written in its frontmatter, [] when it has none" },
     pr: { type: ['number', 'null'], description: 'null when committed; the PR number of a blocked flip landed through a PR' },
     branch: { type: 'string' },
     worktree: { type: 'string', description: 'the absolute path of the worktree the branch is checked out in' },
@@ -292,6 +297,9 @@ const callPlugin = async (name, prompt, opts) => {
     last = await call(prompt, { ...opts, agentType: candidate })
     if (last.ok || !/agent type .*not found|unknown agent/i.test(last.why)) { if (last.ok) pluginTypes[name] = candidate; return last }
   }
+  // Every name refused: the installed plugin predates this agent (its agents and
+  // this script ship together, so a stale cache or an unreloaded session).
+  if (last && !last.ok && /agent type .*not found|unknown agent/i.test(last.why)) return { ok: false, why: `the ${name} agent is not installed under ${PLUGIN_NAME}:${name} or ${name} — the plugin this session loaded is older than this workflow: run /reload-plugins or restart Claude Code, then relaunch (${String(last.why).slice(0, 160)})` }
   return last || { ok: false, why: `${name} agent not found under any name` }
 }
 const callWatcher = (prompt, opts) => callPlugin('merge-watcher', prompt, opts)
@@ -317,7 +325,7 @@ You are the RESUME stage of an unattended run. Report what an earlier run left b
 Report the default branch name in \`base\` (\`gh repo view --json defaultBranchRef -q .defaultBranchRef.name\`) and the backlog directory CLAUDE.md's sweap config names in \`backlog_dir\`.
 Map each worktree, PR and plan to the backlog item id it belongs to (the branch name carries the id in lower case with the dot as a dash, e.g. fix/du25-... is DU.25). Return the JSON only.`
 
-const scopePrompt = () => `You are the SCOPE stage of an unattended run. Run \`sweap-frontier\` from the primary checkout (the sweap plugin's bin/ is on PATH; if the command is missing or fails, set \`command_missing\` true and return an empty frontier). It prints the runnable todo items in drain order as JSON. Return the frontier as printed, in its order, with each item's followupOf (null when it has none), and the malformed list as printed. Do not read the item files; do not filter, reorder or judge the items — the run decides what to pick. Return the JSON only.`
+const scopePrompt = () => `You are the SCOPE stage of an unattended run. Run \`sweap-frontier\` from the primary checkout (the sweap plugin's bin/ is on PATH; if the command is missing or fails, set \`command_missing\` true and return an empty frontier). It prints the runnable todo items in drain order as JSON. Return the frontier as printed, in its order, with each item's followupOf, reviewDimensions and answeredQuestion as printed, and the malformed list as printed. When the output is too long to show and is saved to a file, Read that file and copy all of it: a frontier cut short reads as drained. Read no other file; do not filter, reorder or judge the items — the run decides what to pick. Return the JSON only.`
 
 const implementPrompt = (item, resume, prior) => `${READ_FIRST} Then read the playbook between \`<!-- worker-brief:begin -->\` and \`<!-- worker-brief:end -->\`: that brief binds you.
 
@@ -340,7 +348,7 @@ Order of work:
 
 Blocked: when the spec is genuinely ambiguous, a premise is unsatisfiable, or a gate stays red after three DISTINCT root-cause attempts, commit what you built so far on your branch and return outcome \`blocked\` with the question verbatim and \`pr\` null. Do not edit the item's status and do not push: the run lands the flip in a PR of its own, off the default branch, so no unreviewed code rides along. Before escalating a symptom, grep the backlog's \`discovered/\` inbox for a prior note on it. Never \`status: attended\`; never guess.
 
-Return the JSON only: outcome, pr, branch, worktree, red_green (verbatim), premises, notes_filed, question, report.`
+Return the JSON only: outcome, pr, branch, worktree, red_green (verbatim), review_dimensions (the item file's \`review-dimensions:\` list as written, \`[]\` when empty), premises, notes_filed, question, report.`
 
 const wtOf = (impl) => impl.worktree || `(none known — before any git operation on this branch run \`git worktree add <the path CLAUDE.md or the playbook names for this project> ${impl.branch}\`; never use the primary checkout)`
 const watchPrompt = (item, impl, previous) => `Watch PR #${impl.pr} for backlog item ${item.id} (branch \`${impl.branch}\`, worktree ${wtOf(impl)}, base = the repository's default branch) exactly as your instructions say: foreground, bounded calls of \`sweap-merge tick ${impl.pr} --budget 540\`, loop until a terminal word, classify a red (and a queued timeout against an empty fleet), verify after a merge.${previous ? ` Previous rounds on this PR: ${previous}` : ''} Return the report shape only.`
@@ -454,7 +462,9 @@ const reviewStage = async (item, impl) => {
     if (fix.value.outcome !== 'committed') return { failed: `review fixer gave up: ${fix.value.summary}` }
   }
   let security = null
-  if ((item.reviewDimensions || []).includes('security')) {
+  // Two copies of the item's tag, from two agents: either one saying security
+  // is enough, so one dropped field cannot skip the review.
+  if ([...(item.reviewDimensions || []), ...(impl.review_dimensions || [])].includes('security')) {
     // A hard gate: one fix round and one re-check; a finding still open is the
     // human's, through a blocked flip.
     const check = async (r) => callPlugin('security-reviewer', securityPrompt(item, impl), { label: `security ${item.id} #${r}`, phase: 'Review', schema: SECURITY, model: MODEL, effort: HUNT_EFFORT })
@@ -496,7 +506,11 @@ let stopped = null
 if (ARGS.bad_args) return { merged, blocked, needs_human: needsHuman, skipped: [], failed, stopped: `args was a string that is not valid JSON — pass an object: ${ARGS.bad_args.slice(0, 200)}` }
 
 phase('Resume')
-const resumed = await call(resumePrompt(), { label: 'resume', phase: 'Resume', schema: RESUME, model: SMALL_MODEL, effort: EFFORT, agentType: 'general-purpose' })
+// Resume, Scope, Publish and Flip only run git, gh and sweap commands, so they
+// run as plugin agents without skills, MCP servers or deferred tools: a
+// general-purpose agent carried 77–90k tokens of those into every call (a
+// consumer run, 2026-12), almost all of it written fresh each time.
+const resumed = await callPlugin('run-stage', resumePrompt(), { label: 'resume', phase: 'Resume', schema: RESUME, model: SMALL_MODEL, effort: EFFORT })
 if (!resumed.ok) return { merged, blocked, needs_human: needsHuman, skipped: IDS || [], failed, stopped: resumed.why }
 const resume = resumed.value
 if (resume.base_red) {
@@ -516,7 +530,7 @@ log(`resume: ${resume.worktrees.length} worktree(s), ${resume.open_prs.length} o
 
 let count = 0
 while (count < MAX_ITEMS) {
-  const scoped = await call(scopePrompt(), { label: `scope #${count + 1}`, phase: 'Scope', schema: SCOPE, model: SMALL_MODEL, effort: EFFORT, agentType: 'general-purpose' })
+  const scoped = await callPlugin('frontier-reader', scopePrompt(), { label: `scope #${count + 1}`, phase: 'Scope', schema: SCOPE, model: SMALL_MODEL, effort: EFFORT })
   if (!scoped.ok) { stopped = scoped.why; break }
   // An empty frontier because the command did not run is not "drained": the
   // goal would send the session to the milestone audit on nothing.
@@ -561,7 +575,7 @@ while (count < MAX_ITEMS) {
     if (reviewed.failed) { failed.push({ id: item.id, why: `${reviewed.failed} (branch ${impl.branch} committed, unpushed, in ${impl.worktree})` }); count++; continue }
     if (reviewed.blocked) { question = reviewed.blocked; flipNotes = reviewed.notes || [] }
     else {
-      const published = await call(publishPrompt(item, impl, reviewed.record, reviewed.notes), { label: `publish ${item.id}`, phase: 'Review', schema: PUBLISH, model: SMALL_MODEL, effort: EFFORT, agentType: 'general-purpose' })
+      const published = await callPlugin('run-stage', publishPrompt(item, impl, reviewed.record, reviewed.notes), { label: `publish ${item.id}`, phase: 'Review', schema: PUBLISH, model: SMALL_MODEL, effort: EFFORT })
       if (!published.ok) { stopped = `${item.id}: ${published.why}`; break }
       if (published.value.outcome !== 'pr-open' || !published.value.pr) { failed.push({ id: item.id, why: `reviewed but not published: ${published.value.report}` }); count++; continue }
       impl = { ...impl, outcome: 'pr-open', pr: published.value.pr, review_rounds: reviewed.review_rounds }
@@ -570,7 +584,7 @@ while (count < MAX_ITEMS) {
   if (question !== null) {
     let pr = impl.outcome === 'blocked' ? impl.pr : null
     if (!pr) {
-      const flipped = await call(flipPrompt(item, question, flipNotes), { label: `flip ${item.id}`, phase: 'Review', schema: PUBLISH, model: SMALL_MODEL, effort: EFFORT, agentType: 'general-purpose' })
+      const flipped = await callPlugin('run-stage', flipPrompt(item, question, flipNotes), { label: `flip ${item.id}`, phase: 'Review', schema: PUBLISH, model: SMALL_MODEL, effort: EFFORT })
       if (!flipped.ok) { stopped = `${item.id}: ${flipped.why}`; break }
       if (flipped.value.outcome === 'pr-open' && flipped.value.pr) { pr = flipped.value.pr; impl = { outcome: 'blocked', pr, branch: flipped.value.branch || `chore/${slug(item.id)}-blocked`, worktree: flipped.value.worktree || '' } }
       else question = `${question} (the blocked flip did not land: ${flipped.value.report})`

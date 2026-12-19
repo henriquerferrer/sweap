@@ -30,7 +30,9 @@ check against —
 - the project's role/permission definitions (the actual role/permission matrix),
 - the shipped data model and prior specs (the entities the new milestone
   interacts with),
-- the committed test suite (lens 6 greps it).
+- the committed test suite (lens 6 greps it),
+- for a milestone with product-visible UI: the surface contract, the route
+  manifest and the navigation component (lens 10 answers from them).
 
 ## The lens — check every item against each
 
@@ -55,7 +57,9 @@ check against —
 6. **Acceptance-criteria testability.** Is every AC an observable, deterministic
    assertion at the layer that can fail for it — a rule (permission, tenancy,
    state machine) against the handler or lib function, a journey / a11y / focus /
-   race in the browser — with concrete role + action + outcome, incl. the
+   race in the browser — with concrete role + action + outcome (a journey that
+   crosses screens says where the task starts and where it lands, and that Back
+   or close returns to the start unless the contract names the exception), incl. the
    negative / unauthorized case, or is any of them vague / wall-clock-dependent /
    unassertable? And is it testable at THIS item: every field, route or control
    the AC exercises is introduced by this item, by one in its `depends_on`
@@ -91,7 +95,12 @@ check against —
    dependencies that were avoidable: those serialize the whole run behind one
    person instead of being startable on day one.
 
-10. **Cross-screen invariants (UI-heavy milestones only).** If the milestone
+10. **Cross-screen invariants (UI-heavy milestones, and any milestone that adds
+    a route, a nav entry or a flow).** For each route, nav entry or flow it adds:
+    is it a new destination or a view of one that exists (a calendar and a list
+    of the same appointments became two nav entries), how is it reached and
+    left, and where does save land? Answer from the contract; an answer the
+    contract does not give is a fork. If the milestone
     touches multiple product-visible screens: is there a decided **surface
     contract** — the invariants every screen shares (page shell, width system,
     control-height scale, sticky regions, overlay-vs-route navigation model,
