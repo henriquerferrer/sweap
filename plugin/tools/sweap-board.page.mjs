@@ -94,10 +94,16 @@ export function renderPage() {
   .ov .num { font-variant-numeric:tabular-nums; white-space:nowrap; }
   .ov .never, .ov .invalid { color:var(--bad); } .ov .not-yet, .ov .before-records { color:var(--muted); }
   .ov summary { cursor:pointer; color:var(--muted); padding:8px 0; }
+  .phone { margin-top:34px; padding-top:14px; border-top:1px solid var(--line); } .phone h2 { margin-top:0; } .phone p { margin:0 0 10px; max-width:64ch; }
+  .phone a { color:var(--accent); } .phone ol { margin:0 0 12px; padding-left:20px; } .phone li { padding:3px 0; } .phone .cmd { user-select:all; overflow-wrap:anywhere; }
+  .phone button { font:inherit; border:1px solid var(--line); background:var(--bg); color:var(--fg); border-radius:6px; padding:6px 14px; cursor:pointer; }
+  .phone button.main { background:var(--accent); border-color:var(--accent); color:var(--bg); } .phone button.copy { font-size:12px; padding:1px 8px; } .phone button:disabled { opacity:.6; cursor:default; }
+  .phone input { font:inherit; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; width:min(320px,100%); }
+  .phone .line { display:flex; flex-wrap:wrap; gap:8px; align-items:center; } #phone-msg { color:var(--muted); min-height:21px; margin:8px 0; } #phone-msg.bad { color:var(--bad); }
 </style></head>
 <body>
 <header><h1>sweap <span id="project">…</span></h1><nav aria-label="Views"><button type="button" id="tab-overview" class="on" aria-pressed="true">Overview</button><button type="button" id="tab-run" aria-pressed="false">Run</button></nav><span id="notes"></span><span id="updated"></span></header>
-<main id="view-overview"><div class="ov" id="overview"><p class="empty">Reading the roadmap…</p></div></main>
+<main id="view-overview"><div class="ov" id="overview"><p class="empty">Reading the roadmap…</p></div><div class="ov" id="phone"></div></main>
 <main id="view-run" class="off">
   <section><h2>Running milestone</h2><div class="card" id="milestone"></div></section>
   <section><h2>Live run</h2>
@@ -332,6 +338,52 @@ document.getElementById("milestone").addEventListener("click", (e) => {
   const cb = typeof navigator !== "undefined" && navigator.clipboard;
   if (!cb || !cb.writeText) return;                       // the command is still on screen to select
   cb.writeText(btn.dataset.cmd).then(() => { btn.textContent = "copied"; setTimeout(() => { btn.textContent = "copy"; }, 1500); }, () => {});
+});
+// Phone alerts: an offer, not a step. Drawn on load and after a click, never by the
+// poll, so a half-typed name is not wiped.
+function phoneHtml(p, open) {
+  const test = '<button type="button" data-phone="test"', msg = '<div id="phone-msg" role="status"></div>', foot = msg + '</section>';
+  const head = '<section class="phone"><h2>Phone alerts' + (p.mode === "off" ? " (optional)" : "") + '</h2>';
+  if (p.mode === "own") return head + '<p>Alerts go through your own command, <code class="cmd">~/.config/sweap/notify</code>. Remove that file to set up phone alerts here instead.</p>' + foot;
+  if (p.mode === "off") return head + '<p>Want your phone to tell you when a run stops, needs you or finishes? sweap can send a short alert through <a href="https://ntfy.sh" target="_blank" rel="noopener">ntfy</a>, a free app. The alert never says which project, and nothing is sent unless you turn this on.</p>'
+    + '<button type="button" class="main" data-phone="on">Turn on phone alerts</button>'
+    + '<details><summary>Already set up on another computer?</summary><div class="line"><input id="phone-name" placeholder="its alert name" aria-label="Alert name from the other computer" autocomplete="off" spellcheck="false"/><button type="button" data-phone="join">Use the same name</button></div></details>' + foot;
+  if (p.mode !== "on") return "";
+  const server = p.server === "https://ntfy.sh" ? "" : ' Choose "Use another server" and enter <code class="cmd">' + esc(p.server) + '</code>.';
+  const steps = '<ol><li>Install the ntfy app: <a href="https://apps.apple.com/app/ntfy/id1625396347" target="_blank" rel="noopener">iPhone</a> or <a href="https://play.google.com/store/apps/details?id=io.heckel.ntfy" target="_blank" rel="noopener">Android</a>.</li>'
+    + '<li>In the app, tap + and subscribe to <code class="cmd">' + esc(p.name) + '</code> <button type="button" class="copy" data-phone="copy" data-name="' + esc(p.name) + '">copy</button>' + server + '</li>'
+    + '<li>' + test + ' class="main">Send a test</button></li></ol>'
+    + '<p class="meta">Keep the name to yourself: anyone who has it can read the alerts.</p>';
+  return head + '<p>On for every sweap project on this computer.</p><details' + (open ? " open" : "") + '><summary>Phone setup and test</summary>' + steps + '</details>' + msg + '<button type="button" data-phone="off">Turn off</button></section>';
+}
+async function phoneCall(body) {
+  const r = await fetch("/phone", body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : { cache: "no-store" });
+  const a = await r.json();
+  if (!r.ok) throw new Error(a.error || "HTTP " + r.status);
+  return a;
+}
+const phoneEl = document.getElementById("phone");
+const phoneSay = (t, bad) => { const m = document.getElementById("phone-msg"); m.textContent = t; m.className = bad ? "bad" : ""; };
+phoneCall().then((p) => { phoneEl.innerHTML = phoneHtml(p, false); }, () => {});
+phoneEl.addEventListener("click", async (e) => {
+  const btn = e.target && e.target.closest ? e.target.closest("button[data-phone]") : null;
+  if (!btn) return;
+  const act = btn.dataset.phone;
+  if (act === "copy") {
+    const cb = typeof navigator !== "undefined" && navigator.clipboard;
+    if (cb && cb.writeText) cb.writeText(btn.dataset.name).then(() => phoneSay("Copied."), () => {});
+    return;
+  }
+  const name = act === "join" ? document.getElementById("phone-name").value.trim() : "";
+  if (act === "join" && !name) return phoneSay("Type the name shown on the other computer.", true);
+  btn.disabled = true;
+  if (act === "test") phoneSay("Sending…");
+  try {
+    const a = await phoneCall({ action: act === "join" ? "on" : act, name });
+    if (act === "test") phoneSay(a.sent ? "Sent. If nothing arrives within a minute, check the name in the app." : "Not sent: the alert server did not answer. Check this computer's connection and try again.", !a.sent);
+    else { phoneEl.innerHTML = phoneHtml(a, act !== "off"); if (act === "off") phoneSay("Turned off. You can remove the name from the ntfy app."); }
+  } catch (err) { phoneSay((err && err.message) || "The board did not answer.", true); }
+  btn.disabled = false;
 });
 document.getElementById("idea-form").addEventListener("submit", async (e) => {
   e.preventDefault();

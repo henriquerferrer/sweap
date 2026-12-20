@@ -348,6 +348,10 @@ test("buildState: a hand-off surfaces in attended with its gated items, not in-f
 
 import { renderPage } from "./sweap-board.page.mjs";
 
+// What the page could load by itself: everything but the links a person clicks and
+// the alert server's address, which the script only compares with.
+const loaded = (html) => html.replace(/https?:\/\/[^"']*w3\.org[^"']*/g, "").replace(/<a href="https:\/\/[^"]*" target="_blank" rel="noopener">/g, "").replace('p.server === "https://ntfy.sh"', "");
+
 test("renderPage returns a self-contained HTML doc with the poll targets", () => {
   const html = renderPage();
   assert.match(html, /<!doctype html>/i);
@@ -355,7 +359,7 @@ test("renderPage returns a self-contained HTML doc with the poll targets", () =>
     assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
   }
   assert.match(html, /\/state\.json/);           // client polls the endpoint
-  assert.ok(!/https?:\/\//.test(html.replace(/https?:\/\/[^"']*w3\.org[^"']*/g, "")), "no external asset URLs");
+  assert.ok(!/https?:\/\//.test(loaded(html)), "no external asset URLs");
   assert.match(html, /prefers-color-scheme/);    // theme-aware
 });
 
@@ -513,7 +517,7 @@ test("renderPage includes the Ideas capture form and list", () => {
     assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
   }
   assert.match(html, /fetch\("\/ideas"/);       // the form posts to the endpoint
-  assert.ok(!/https?:\/\//.test(html.replace(/https?:\/\/[^"']*w3\.org[^"']*/g, "")), "still no external asset URLs");
+  assert.ok(!/https?:\/\//.test(loaded(html)), "still no external asset URLs");
 });
 
 // --- the running-milestone card -------------------------------------------------

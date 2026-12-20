@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 // sweap-board.mjs — loopback-only viewer server + CLI, read-only against all
 // pipeline state (item files, git worktree list, gh pr list, the board
-// annotation file). Its ONLY write is create-only idea capture: POST /ideas
-// creates new files under <backlogDir>ideas/; it never modifies or deletes
-// anything, and never mutates the board or invokes the pipeline.
+// annotation file). In the project its ONLY write is create-only idea capture:
+// POST /ideas creates new files under <backlogDir>ideas/; it never modifies or
+// deletes anything there, and never mutates the board or invokes the pipeline.
+// Outside it, POST /phone writes or removes one settings file of the owner's,
+// ~/.config/sweap/phone, when they turn phone alerts on or off.
 import http from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildState, readConfig, writeIdea, loadItems, deriveBacklog, readMilestoneIndex, auditVerdict } from "./sweap-board.lib.mjs";
+import { phoneState, turnOn, turnOff, sendTest } from "./sweap-phone.mjs";
 import { readChecks } from "./sweap-product-check.mjs";
 import { buildOverview, readRecords, readBaseline, gitFacts, overviewText, headline, subline, auditWords, followupWords, asOfWords, mergedWords, checkWords, selfWords } from "./sweap-board.overview.mjs";
 import { renderPage } from "./sweap-board.page.mjs";
@@ -18,10 +22,28 @@ const run = (cmd, cwd, opts = {}) => (args) => new Promise((resolve) => {
   execFile(cmd, args, { cwd, maxBuffer: 8 * 1024 * 1024, ...opts }, (err, stdout) => resolve({ stdout: stdout || "", code: err ? (err.code || 1) : 0 }));
 });
 
-// Loopback-only guard for the write route: accepts Host 127.0.0.1|localhost
+// Loopback-only guard for the write routes and the phone settings (the alert name
+// is a secret): accepts Host 127.0.0.1|localhost
 // (any port) and, when present, an Origin whose host is likewise loopback —
 // blocks CSRF/DNS-rebinding from a page loaded on some other origin.
 const localHost = (h) => /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(String(h || ""));
+function fromThisMachine(req) {
+  if (!localHost(req.headers.host)) return false;
+  if (!req.headers.origin) return true;
+  try { return localHost(new URL(req.headers.origin).host); } catch { return false; }
+}
+// The body of a small JSON post, or an answer already sent and no call.
+function readJson(req, res, then) {
+  let raw = "";
+  req.setEncoding("utf8");
+  req.on("data", (c) => { raw += c; if (raw.length > 64 * 1024) { res.writeHead(413); res.end("too large"); req.destroy(); } });
+  req.on("end", () => {
+    if (res.writableEnded) return;
+    let parsed;
+    try { parsed = JSON.parse(raw || "{}"); } catch { res.writeHead(400); return res.end("invalid JSON"); }
+    then(parsed || {});
+  });
+}
 
 // The audit verdict for the running-milestone card. Prefers the repo's VENDORED
 // gate when it exists, exactly like /sweap:milestone's and /sweap:roadmap's pre-flights do:
@@ -117,7 +139,7 @@ export function strandedRunner(projectDir, sh = run("bash", projectDir, { timeou
   return () => sh([fileURLToPath(new URL("../hooks/stranded-roadmap.sh", import.meta.url))]);
 }
 
-export function createServer({ projectDir, git = run("git", projectDir, { timeout: 10000 }), gh = run("gh", projectDir), audit = auditRunner(projectDir), stranded = strandedRunner(projectDir), ghCacheMs = 15000, strandedCacheMs = 15000 }) {
+export function createServer({ projectDir, git = run("git", projectDir, { timeout: 10000 }), gh = run("gh", projectDir), audit = auditRunner(projectDir), stranded = strandedRunner(projectDir), ghCacheMs = 15000, strandedCacheMs = 15000, home = homedir(), phoneTest = sendTest }) {
   let ghCache = { key: null, at: 0, promise: null };
   const cachedGh = (args) => {
     const key = JSON.stringify(args); const now = Date.now();
@@ -135,20 +157,8 @@ export function createServer({ projectDir, git = run("git", projectDir, { timeou
   const PAGE = renderPage();
   const srv = http.createServer(async (req, res) => {
     if (req.method === "POST" && req.url === "/ideas") {
-      if (!localHost(req.headers.host)) { res.writeHead(403); return res.end("forbidden"); }
-      const origin = req.headers.origin;
-      if (origin) {
-        let originHost;
-        try { originHost = new URL(origin).host; } catch { res.writeHead(403); return res.end("forbidden"); }
-        if (!localHost(originHost)) { res.writeHead(403); return res.end("forbidden"); }
-      }
-      let raw = "";
-      req.setEncoding("utf8");
-      req.on("data", (c) => { raw += c; if (raw.length > 64 * 1024) { res.writeHead(413); res.end("too large"); req.destroy(); } });
-      req.on("end", () => {
-        if (res.writableEnded) return;
-        let parsed;
-        try { parsed = JSON.parse(raw || "{}"); } catch { res.writeHead(400); return res.end("invalid JSON"); }
+      if (!fromThisMachine(req)) { res.writeHead(403); return res.end("forbidden"); }
+      return readJson(req, res, (parsed) => {
         try {
           const { backlogDir } = readConfig(projectDir);
           const { file } = writeIdea(projectDir, backlogDir, { title: parsed.title, body: parsed.body, now: Date.now() });
@@ -159,7 +169,19 @@ export function createServer({ projectDir, git = run("git", projectDir, { timeou
           res.end("error: " + e.message);
         }
       });
-      return;
+    }
+    if (req.url === "/phone" && (req.method === "GET" || req.method === "POST")) {
+      if (!fromThisMachine(req)) { res.writeHead(403); return res.end("forbidden"); }
+      const answer = (code, body) => { res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify(body)); };
+      if (req.method === "GET") return answer(200, phoneState(home));
+      return readJson(req, res, async ({ action, name }) => {
+        try {
+          if (action === "on") return answer(200, turnOn(home, name));
+          if (action === "off") return answer(200, turnOff(home));
+          if (action === "test") return answer(200, { sent: await phoneTest(home) });
+          answer(400, { error: "unknown action" });
+        } catch (e) { answer(400, { error: e.message }); }
+      });
     }
     if (req.method !== "GET") { res.writeHead(405); return res.end("read-only"); }
     try {
@@ -250,7 +272,7 @@ if (isMain && process.argv[2] === "frontier") {
   try { port = await listenWithFallback(srv, args.port, "127.0.0.1"); }
   catch (e) { process.stderr.write(`sweap-board: cannot start — ${e.message}\n`); process.exit(1); }
   const url = `http://127.0.0.1:${port}/`;
-  process.stdout.write(`sweap-board: ${url}  (project: ${args.projectDir})\nread-only (writes only new idea files under the roadmap ideas/ inbox) — Ctrl-C to stop\n`);
+  process.stdout.write(`sweap-board: ${url}  (project: ${args.projectDir})\nread-only (writes only new idea files under the roadmap ideas/ inbox, and your phone alert setting) — Ctrl-C to stop\n`);
   // The audit check runs in its own process group, so it outlives a Ctrl-C
   // unless it is stopped here. (A SIGKILL cannot be caught: the check then runs
   // out its own time, and it only reads.)

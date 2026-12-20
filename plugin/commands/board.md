@@ -49,7 +49,12 @@ repo's vendored copy when present, else the plugin's; `--check` reports, and its
 only write is a temp dir it removes), and `stranded-roadmap.sh` (diffs local
 refs, fetches nothing, writes nothing).
 
-Its ONLY write is create-only idea capture: the Ideas form writes *new* files under `<backlog.dir>ideas/` (triaged later by `/sweap:roadmap`).
+The foot of the Overview offers **phone alerts**: optional, off by default. Turning
+them on writes one settings file outside every project, `~/.config/sweap/phone`,
+and from then on a run that stops, needs the human or finishes also sends a short
+[ntfy](https://ntfy.sh) alert that names no project.
+
+In the project, its ONLY write is create-only idea capture: the Ideas form writes *new* files under `<backlog.dir>ideas/` (triaged later by `/sweap:roadmap`).
 Those files land UNTRACKED — the form is an HTTP POST with no Claude session
 behind it, so nothing can open a PR for them at capture time. They are picked up
 by the sweep rule (playbook, End-of-run hygiene): the next gated PR any session

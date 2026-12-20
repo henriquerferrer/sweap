@@ -54,6 +54,19 @@ Install sweap in your current project:
 
 This initializes the agentic-dev loop, enabling per-feature isolation and automated gating.
 
+### Alerts on your phone (optional)
+
+When a run stops, waits for you or finishes, sweap shows a desktop notification.
+To get it on your phone too, open `/sweap:board` and choose **Turn on phone
+alerts** at the foot of the Overview. It gives you a private name to subscribe to
+in the free [ntfy](https://ntfy.sh) app, and a button to send a test. The alert
+says what kind of thing happened and never which project. sweap sends nothing
+until you turn this on.
+
+For anything else (a chat, a script), put an executable at
+`~/.config/sweap/notify`. sweap calls it with the repo name, a headline and one or
+two sentences, and sends no phone alert of its own.
+
 ### Mobbin, for UI work (optional)
 
 sweap bundles the [Mobbin](https://mobbin.com) MCP server, which its UI skill

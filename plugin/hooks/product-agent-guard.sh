@@ -119,12 +119,12 @@ check_path_tool() {
         case "$pat" in
           *..*) deny "$atype: a Glob pattern with '..' climbs out of the tree. $WHY" ;;
           /*) inside "$pat" || deny "$atype: an absolute Glob pattern outside the tree. $WHY" ;;
-          *[{,]/*) deny "$atype: a Glob pattern with an absolute alternative in braces. $WHY" ;;
+          *[\{,]/*) deny "$atype: a Glob pattern with an absolute alternative in braces. $WHY" ;;
         esac
       fi
       if [ "$tool" = "Grep" ]; then
         case "$(field '.tool_input.glob')" in
-          *..*|/*|*[{,]/*) deny "$atype: a Grep glob that climbs out of the tree or names an absolute path. $WHY" ;;
+          *..*|/*|*[\{,]/*) deny "$atype: a Grep glob that climbs out of the tree or names an absolute path. $WHY" ;;
         esac
       fi
       ;;
