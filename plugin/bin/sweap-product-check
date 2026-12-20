@@ -1,0 +1,25 @@
+#!/bin/sh
+# sweap-product-check — bare-name entry point for tools/sweap-product-check.mjs,
+# the deterministic half of the product check (unpack, land, pending, latest,
+# status, stats). A bare command because $CLAUDE_PLUGIN_ROOT is unset in a
+# model-issued Bash call; the plugin's bin/ is on PATH. Same resolution
+# mechanism as bin/sweap-note (read its header).
+set -u
+
+self=$0
+case $self in
+  */*) ;;
+  *) self=$(command -v -- "$self") || exit 127 ;;
+esac
+n=0
+while [ -L "$self" ] && [ "$n" -lt 40 ]; do
+  link=$(readlink "$self") || break
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+  n=$((n + 1))
+done
+root=$(CDPATH='' cd -P -- "$(dirname "$self")/.." && pwd -P) || exit 1
+
+exec node "$root/tools/sweap-product-check.mjs" "$@"

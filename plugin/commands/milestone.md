@@ -127,12 +127,31 @@ already enforces, does not.
 **The same pass, over follow-ups already in the backlog**: every unblocked
 `status: todo` item with `followup_of:` set and no `harm:` — what an older
 plugin promoted mechanically, or an audit filed before this rule. Skip an item
-that carries `blocked:` (a human's answer made it work) or that another open
-item names in `depends_on` (its author declared it needed). Tag the rest
+that carries `blocked:` (a human's answer made it work), `approved_by: human`
+(a human chose "fix now" for a product-check note: see `/sweap:roadmap`), or
+that another open item names in `depends_on` (its author declared it needed). Tag the rest
 (`harm:` + `## Harm`), or park it: `status: deferred` with `premise: parked
 <date> — no harm class: <reason>`. **Never move a follow-up to `archive/`** —
 the audit record that filed it names the file, and the gate fails a record
 whose file is gone.
+
+**The product check's results, before the triage above.** Run
+`sweap-product-check pending`: each line is a finished product check whose
+report has no PR yet (the session that ran it ended first). Land each one with
+`sweap-product-check land <dir>` and `sweap-merge watch <n>`, in its own PR;
+exit 3 means that milestone's audit record is not on the default branch yet —
+skip it, the next kickoff tries again. Then run `sweap-product-check stats` and,
+when it prints a warning (over ~10% of decided product-check notes were dropped
+or parked), put that line in the run summary.
+
+**Product-check direction notes** (`kind: direction` with `product_check_key:`
+and `review: required`) are never parked and never triaged here. List them at
+every kickoff, with the other direction notes below, until a human decides each
+one. When a human is at this kickoff, offer the four answers from
+`/sweap:roadmap` (fix now, a named future milestone, deliberate, drop) as ONE
+batched list, take what they answer, and land it the way that command does; a
+note they skip stays listed. A non-interactive kickoff lists them, decides
+nothing, and goes on. They never hold the run.
 
 Notes with no resolvable target, every `kind: direction` note, and every note
 the board lib reports as `kind: unknown` are NOT triaged here — list them
@@ -317,7 +336,9 @@ deferred_handoffs: [<ids the human deferred at the fork, if any>]
 ```
 
 Flat single-line keys and inline lists, the same format contract as every other
-sweap file. Write it **only on the paths that actually print a goal** — not
+sweap file. `/sweap:milestone-audit` appends one `product_check: <M> <sha7> <run id>
+[<status>]` line below the frontmatter when it launches the product check; that
+line is how a later turn resumes the check instead of relaunching it. Write it **only on the paths that actually print a goal** — not
 when the hand-off fork holds the goal ("do them now"), and not when there is
 nothing to run. Overwrite any existing file: one run at a time. Nothing in the
 loop reads this to decide anything (status truth stays the item files), so a
@@ -424,7 +445,9 @@ that drains every item but stops before the audit has stopped early. This
 holds whether the goal is printed here or hand-written: if a milestone `/goal`
 is ever hand-written rather than printed by `/sweap:milestone` (or the user pastes
 one), the audit-and-triage clause is part of the definition of done, not
-optional. For a UI-heavy milestone (its `review.dimensions` tags include `ui`)
+optional. The product check `/sweap:milestone-audit` launches is part of the same
+clause, but only as far as its return: it never gates the milestone, a stopped or
+partial check still ends it, and its report PR lands later. For a UI-heavy milestone (its `review.dimensions` tags include `ui`)
 the audit clause covers **both** the `/sweap:milestone-audit` code pass **and** the
 Tier-2 UI audit (see the playbook's "Milestone audit" section and the
 `ui-design` skill §8) — whose scope is every route carrying surface-contract
@@ -441,7 +464,9 @@ travels with the completing run instead).
 /goal This goal is MET when ANY ONE of these is shown in the conversation: (A)
 every outstanding audit follow-up item and every <MILESTONE> item is [done] per its
 definition of done, and /sweap:milestone-audit <MILESTONE> (plus the Tier-2 UI audit for
-a UI-heavy milestone) has run and been triaged; (B) the sweap:run workflow
+a UI-heavy milestone) has run and been triaged, and the product check it launches has
+returned in any state (a report, a partial report, or stopped with its reason) with its
+run id recorded in .claude/sweap-run.md; (B) the sweap:run workflow
 returned "batch and <MILESTONE> frontier drained" with no item under failed,
 while <MILESTONE> items remain open because every
 remaining [todo] waits on a [blocked], [attended] or [deferred] item, or the
@@ -454,7 +479,9 @@ item with the sweap:run workflow and never by hand — launch it now with
 Workflow({name: "sweap:run", args: {"ids": [<D, in drain order>], "milestone":
 "<MILESTONE>"}}), args as an object; while it runs, end your turn and wait for
 its result, never poll it. When it returns drained and every <MILESTONE> item is
-[done], run /sweap:milestone-audit <MILESTONE> and triage — that is (A). When it
+[done], run /sweap:milestone-audit <MILESTONE> and triage; that command launches the
+product check after its workflow returns, and you resume that check by its run id, never
+relaunch it fresh, and never wait on its PR — that is (A). When it
 returns drained with items still open, that is (B): stop; the audit waits for
 the run that completes the milestone. When it returns drained with items under
 failed, relaunch it fresh once with the same args; if they fail again, that is

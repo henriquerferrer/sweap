@@ -127,6 +127,8 @@ back. `sweap-note discovered "<title>" gap|direction "<item id or PR #n>"
 `gap` = the spec promised it; `direction` = it never did (when unsure,
 `direction`). File everything you see and do not argue its importance — the next
 `/sweap:milestone` triages gaps against the harm bar, `/sweap:roadmap` decides directions.
+(The product check files its own notes, one per problem, with a `product_check_key:`;
+never file a second note for a problem one already names.)
 A status flip travels only in its own item's PR; the index changes only at
 `/sweap:roadmap`.
 
@@ -318,10 +320,12 @@ overrides only the keys that differ from the baked defaults. The keys:
   check-in), not an item — the items run inside the workflow — so the bound is
   a backstop against a session relaunching a stopped workflow forever, not a
   measure of work.
-- **`test.url`** / **`test.seed`** — optional, read only by `/sweap:walkthrough`: the
-  URL the acceptance pass opens (never production) and the ONE command allowed
-  to create test data. Undeclared, `/sweap:walkthrough` opens nothing and seeds
-  nothing by itself — the human drives.
+- **`test.url`** / **`test.seed`** — optional: the URL `/sweap:walkthrough`'s
+  acceptance pass opens (never production) and the ONE command allowed to create
+  test data. Undeclared, `/sweap:walkthrough` opens nothing and seeds nothing by
+  itself — the human drives. The product check's live arm uses `test.seed`
+  only when it takes the per-run database from the environment; otherwise it
+  seeds through the UI.
 
 References to `ROADMAP.md`, the milestone prefix `F`, and `just …` recipe names
 below are the baked defaults; a project that overrides them reads its own values
@@ -1652,6 +1656,75 @@ Hard-won rules for the required check, WHERE ONE IS AVAILABLE (research memo,
    expansion. The dividing line between bucket 1 and 3 is the acceptance
    criteria — failed-the-spec is a bug; not-in-the-spec is a direction call.
 
+### Product check (after the audit workflow, every milestone)
+
+The audit reads code lens by lens; the product check reads the whole product
+role by role, for what no per-screen or per-PR check sees: a missing
+capability, a navigation dead end, lost context, an unconfirmed destructive
+action, a business-rule gap, a role surprise. Two by-hand runs on one consumer
+found 58–63 problems each, 21 verified critical or major, most of the
+data-safety ones only from the live arm. So it runs unattended at every
+milestone end, and it is the `sweap:product-check-workflow`
+(`workflows/product-check.js`); `/sweap:product-check` is its attended front
+door. The doctrine:
+
+- **When.** `/sweap:milestone-audit` launches it after the audit workflow
+  returns, on the commit the audit read, and records the run id in
+  `.claude/sweap-run.md`. The milestone is done when the check has returned in
+  any state with its run id recorded; it never gates and its PR is never
+  waited on. Idempotent per (milestone, sha7): a finished check returns
+  `already-done`; a crashed one is resumed by run id, never relaunched fresh.
+- **Isolation, honestly.** The arms read a `git archive` tree with no `.git`,
+  no backlog, audits, notes, research or earlier reports. The readers are
+  `product-arm` (Read, Grep, Glob; `omitClaudeMd: true`) and the live arm
+  `product-live`; `hooks/product-agent-guard.sh` denies them any path outside
+  a running check's tree and output directory, and denies the live arm the
+  destructive container, service, kill and git commands it can recognise. That
+  shell guard is a seatbelt, not a jail: a shell line cannot be fully parsed,
+  so a variable, a project recipe or a `cat` outside the tree gets past it, and
+  what Claude Code passes every subagent (auto-memory, the session's own user
+  messages) is not withheld; the report's `isolation:` line says so.
+- **The live arm** follows the kickoff's services ladder (it may run
+  `services.up`; it never stops, recreates or prunes), takes an attempt suffix
+  from the shell, a port outside the e2e harness's hashed range, an explicit
+  server timeout and `caffeinate -i`, and runs a canary and a per-task liveness
+  probe, so a broken environment reads as `degraded`, never as product bugs.
+  Its status is `ran`, `partial`, `degraded` or `skipped`, with the reason. Two
+  non-ran in a row notify.
+- **New since last, by git.** Each problem has a stable key. A Diff stage
+  matches against the last report's open findings and asks git whether the
+  construct existed at the last check's commit: `introduced`, `regressed`,
+  `newly seen`, `still open`; `fixed` only when the code at the new commit
+  shows it. The script computes every count. The ledger (the report's open
+  findings) holds questions too, each with its hold: `audit <M>` when the
+  milestone audit already held it, `deliberate` when the human said so (a line
+  in the surface contract), so neither is filed at a later milestone. A diff
+  that cannot be trusted (the agent read a different number of earlier
+  findings than the report holds, or more than half came out new against a
+  non-empty prior) files nothing that run and adds its new problems to the
+  ledger as `unconfirmed`, so the next run can match them and the trip does
+  not latch.
+- **Filing, through the notes flow, one note per problem.** A verified defect
+  with the class security or data-loss (in any state), or wrong-data git calls
+  introduced or regressed, is a `gap` note for the kickoff's harm triage.
+  Every other verified critical or major problem, every "is this deliberate?"
+  question, every missing capability, and anything only the live arm saw when
+  it did not fully run is a `direction` note with `review: required`: never
+  parked, listed at every kickoff until a human answers it (fix now, a named
+  future milestone, deliberate, drop — `/sweap:roadmap`). Minors stay in the
+  report. A later check updates its open note instead of filing a second one,
+  and closes it only on code evidence.
+- **Where it lands.** The state directory
+  `~/.local/state/sweap/<repo>/product-checks/<M>-<sha7>/` holds the report,
+  `status.json`, the notes plan and the live arm's screenshots; it outlives the
+  session. `sweap-product-check land` commits the report to
+  `<backlog.dir>product-checks/` with the notes in one roadmap-only PR, after
+  the audit record (during debt CI reds every PR); the next kickoff lands any
+  finished report that has none. The board's Overview shows each audited
+  milestone's check (`ran`, `live skipped`, `missing` ...), the "is complete"
+  notification says it too, `/sweap:walkthrough` reads the latest report, and
+  the go-live hand-off reads out its **Before go-live** list.
+
 ### UI audit
 
 **UI audit (UI-heavy milestones).** When a completed milestone carries
@@ -1738,6 +1811,7 @@ in-flight branch at width 1 too, and a Free-plan repo never reports BEHIND.
 | `/sweap:board` (read-only viewer) | Local loopback page showing the live run (frontier/in-flight/open-PRs/hand-offs/blocked) + backlog + dep graph; derives state from item files + git + PRs, never writes | User runs; safe during autonomous runs |
 | `/sweap:handoff <id>` | Walks one `[attended]` hand-off with the human, then flips it to done through a gated PR on their explicit confirmation | User runs; interactive only |
 | `sweap-merge watch <n>` (`sweap-merge status`) | Background merge driver for one PR: waits on the base branch's expected checks pinned to the head, runs the merge gate, merges, runs the post-merge hooks; exits with one terminal word. Run via Bash `run_in_background: true`; Monitor optional. A bare command because the plugin's `bin/` is on the Bash tool's PATH — `$CLAUDE_PLUGIN_ROOT` is unset in a model-issued Bash call. Allowlist `Bash(sweap-merge:*)` | Claude (the session that owns the PR) |
+| `/sweap:product-check` (and `sweap:product-check-workflow`) | The whole product from its users' roles, for what no per-screen or per-PR check sees: a code task walkthrough, a navigation-structure review and, when the e2e harness gives a throwaway local copy, a live task test, verified, merged and compared with the last check. Runs unattended at every milestone end (launched by `/sweap:milestone-audit` after the audit workflow); files one note per problem (harm-class gaps, everything else as `review: required` direction notes). `sweap-product-check land` lands the report after the audit record | The milestone goal, unattended; or the user, by hand |
 | `/sweap:unblock <id>` | Walks one `[blocked]` question with the human — prepares the fork, never answers it — then closes it through a gated PR (`todo` + authored spec, or `done`) | User runs; interactive only |
 | `sweap:run` (workflow) | The per-item loop held in a script: frontier before every item (`sweap-frontier`), one fresh implementer per item, the `merge-watcher` agent for the CI wait, a fresh fixer per red; strictly serial; `{ids, milestone}` scope it to the kickoff's batch and then one milestone. Pauses at a 5-hour limit (twice per run, interactive subscription session only), stops at a weekly wall, a dead agent or a red base; a relaunch is a fresh launch with the same args (the frontier is live) | The run session, from the goal's driver sentence; a human only pastes the goal |
 | `sweap-fleet` | Can the self-hosted runner fleet run this repo's CI: the label sets CI targets (from the newest run of each workflow) against the runners online, plus runner versions retiring within a week. Read-only JSON. The run's Resume stage, the `merge-watcher` and `/sweap:milestone` all ask it, so a dead fleet stops a run instead of queueing a PR per item | Claude (any stage), or the user |

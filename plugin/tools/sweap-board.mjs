@@ -10,6 +10,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildState, readConfig, writeIdea, loadItems, deriveBacklog, readMilestoneIndex, auditVerdict } from "./sweap-board.lib.mjs";
+import { readChecks } from "./sweap-product-check.mjs";
 import { buildOverview, readRecords, readBaseline, gitFacts, overviewText, headline, subline, auditWords, followupWords, asOfWords, mergedWords, checkWords, selfWords } from "./sweap-board.overview.mjs";
 import { renderPage } from "./sweap-board.page.mjs";
 
@@ -94,9 +95,11 @@ export async function projectOverview(projectDir, { git, audit = null, headCache
   const { backlogFile, backlogDir } = readConfig(projectDir);
   const records = readRecords(projectDir, backlogDir);
   const facts = await gitFacts(git, records, backlogDir, headCache);
+  let checks = null;
+  try { checks = readChecks(projectDir, backlogDir); } catch { /* listed without the product check */ }
   return buildOverview({
     items: loadItems(projectDir, backlogDir), index: readMilestoneIndex(projectDir, backlogFile),
-    records, baseline: readBaseline(projectDir), facts, audit,
+    records, baseline: readBaseline(projectDir), facts, audit, checks,
   });
 }
 

@@ -238,8 +238,8 @@ function overviewHtml(o) {
   if (o.error) return '<p class="big">The overview could not be built.</p><p class="meta">' + esc(o.error) + ' The Run tab is not affected.</p>';
   const stepRow = (s) => '<div class="step"><b>' + esc(s.id) + '</b> ' + esc(s.title) + '<div class="meta"><span class="' + (/^you/.test(s.owner) ? "you" : "") + '">' + esc(s.owner) + '</span>'
     + (s.ready ? (s.status === "attended" ? ' · /sweap:handoff ' + esc(s.id) : s.status === "blocked" ? ' · /sweap:unblock ' + esc(s.id) : "") : s.status === "deferred" || s.quiet ? "" : " · waiting on another step") + '</div></div>';
-  const row = (r) => '<tr><td>' + esc(r.name) + ' <span class="meta">' + esc(r.id) + '</span></td><td class="num">' + esc(r.mergedWords) + '</td><td>' + esc(r.followupWords) + '</td><td class="' + esc(r.audit.state) + '">' + esc(r.auditWords) + '</td></tr>';
-  const table = (rows) => '<div class="wide"><table><thead><tr><th>Milestone</th><th>Merged</th><th>Follow-ups</th><th>Audit</th></tr></thead><tbody>' + rows.map(row).join("") + '</tbody></table></div>';
+  const row = (r) => '<tr><td>' + esc(r.name) + ' <span class="meta">' + esc(r.id) + '</span></td><td class="num">' + esc(r.mergedWords) + '</td><td>' + esc(r.followupWords) + '</td><td class="' + esc(r.audit.state) + '">' + esc(r.auditWords) + '</td><td class="pc-' + esc(r.check ? r.check.state : "none") + '">' + esc(r.check ? r.check.word : "") + '</td></tr>';
+  const table = (rows) => '<div class="wide"><table><thead><tr><th>Milestone</th><th>Merged</th><th>Follow-ups</th><th>Audit</th><th>Product check</th></tr></thead><tbody>' + rows.map(row).join("") + '</tbody></table></div>';
   const open = o.rows.filter(r => !r.settled), shut = o.rows.filter(r => r.settled);
   return '<p class="big">' + esc(o.headline) + '</p><p class="meta">' + esc(o.subline) + '</p>'
     + (o.launch && !o.launch.done && o.launch.before.length ? '<h2>Left before it</h2>' + o.launch.before.map(stepRow).join("") : "")
