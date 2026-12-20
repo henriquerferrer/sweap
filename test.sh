@@ -23,6 +23,10 @@ set -uo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 
+# The suites raise made-up notifications. Never hand one to the owner's real
+# command (~/.config/sweap/notify): it would ring a phone.
+export SWEAP_NOTIFY_HOOK=/dev/null
+
 quiet=0
 for arg in "$@"; do
   case "$arg" in
