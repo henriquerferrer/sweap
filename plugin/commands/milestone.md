@@ -119,8 +119,9 @@ already enforces, does not.
   backlogDir, <file>, { declined: "parked: <one-line reason>" })`. The note
   stays in `discovered/archive/`, greppable by `declined: parked`; moving it
   back re-opens it.
-- **No class, and a human filed it** (a `/sweap:walkthrough` or `/sweap:handoff` session —
-  its `discovered_by:` or its body says so) **→ leave it in the inbox** and list
+- **No class, and a human filed it** (its `discovered_by:` starts with `owner (` or
+  names a walkthrough or hand-off session, or its body records what the owner
+  said or saw) **→ leave it in the inbox** and list
   it with the `direction` notes below. The bar filters what agents noticed,
   never what the owner asked for; `/sweap:roadmap` decides it with them.
 

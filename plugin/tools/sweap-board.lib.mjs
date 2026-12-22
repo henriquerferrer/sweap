@@ -276,7 +276,8 @@ export function writeIdea(projectDir, backlogDir, { title, body = "", now }) {
   const dir = join(projectDir, backlogDir, "ideas");
   mkdirSync(dir, { recursive: true });
   let file = slug + ".md";
-  for (let n = 2; existsSync(join(dir, file)); n++) file = `${slug}-${n}.md`;
+  // Also clear of ideas/archive/, so archiving a re-filed title can never hit EEXIST.
+  for (let n = 2; existsSync(join(dir, file)) || existsSync(join(dir, "archive", file)); n++) file = `${slug}-${n}.md`;
   const content = `---\ntitle: ${t}\ncreated: ${new Date(now).toISOString()}\n---\n\n${String(body || "").trim()}\n`;
   writeFileSync(join(dir, file), content, { flag: "wx" });
   return { file: join(backlogDir, "ideas", file) };
@@ -404,18 +405,43 @@ export function nextItemId(projectDir, backlogDir, milestone) {
 // `resolved` closes a note whose problem the code now shows fixed (the product
 // check closes its own notes only on code evidence at a new commit).
 export function archiveDiscovered(projectDir, backlogDir, file, { promotedTo = "", declined = "", resolved = "" } = {}) {
-  const name = basename(file);
-  const src = join(projectDir, backlogDir, "discovered", name);
   const flat = (v) => String(v).replace(/\s+/g, " ").trim();
-  const key = promotedTo ? `promoted_to: ${String(promotedTo).trim()}` : declined ? `declined: ${flat(declined)}` : resolved ? `resolved: ${flat(resolved)}` : null;
+  const key = flat(promotedTo) ? `promoted_to: ${flat(promotedTo)}` : flat(declined) ? `declined: ${flat(declined)}` : flat(resolved) ? `resolved: ${flat(resolved)}` : null;
   if (!key) throw new Error("promotedTo, declined or resolved required");
-  const text = readFileSync(src, "utf8");
-  const out = text.replace(/^---\n([\s\S]*?)\n---/, (_, fm) => `---\n${fm}\n${key}\n---`);
-  const dir = join(projectDir, backlogDir, "discovered", "archive");
+  return archiveInbox(projectDir, backlogDir, "discovered", file, key);
+}
+
+// An idea ends the same way a note does: /sweap:roadmap gives it an answer —
+// the item(s) it became, or the human's reason to drop it — and the answer is
+// written into the file as it moves to ideas/archive/. An idea nobody answered
+// is never archived: it stays in the inbox and is asked again.
+export function archiveIdea(projectDir, backlogDir, file, { promotedTo = "", declined = "" } = {}) {
+  const flat = (v) => String(v).replace(/\s+/g, " ").trim();
+  const key = flat(promotedTo) ? `promoted_to: ${flat(promotedTo)}` : flat(declined) ? `declined: ${flat(declined)}` : null;
+  if (!key) throw new Error("promotedTo or declined required");
+  return archiveInbox(projectDir, backlogDir, "ideas", file, key);
+}
+
+// Appends `key` to the frontmatter and moves the file to <inbox>/archive/,
+// create-only. The block is found exactly as parseFrontmatter finds it (a first
+// line and the next line that are `---`, CRLF tolerated, an empty block
+// allowed), so the key always lands where the reader looks. A file with no
+// block is refused rather than moved: moving it would delete the inbox copy
+// and keep no record of the decision.
+function archiveInbox(projectDir, backlogDir, inbox, file, key) {
+  const name = basename(file);
+  const src = join(projectDir, backlogDir, inbox, name);
+  const lines = readFileSync(src, "utf8").split("\n");
+  const fence = (l) => l.replace(/\r$/, "") === "---";
+  const close = fence(lines[0]) ? lines.findIndex((l, i) => i > 0 && fence(l)) : -1;
+  if (close === -1) throw new Error(`${name}: no frontmatter to record the decision in (add a title: block and retry)`);
+  lines.splice(close, 0, key);
+  const out = lines.join("\n");
+  const dir = join(projectDir, backlogDir, inbox, "archive");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, name), out, { flag: "wx" });
   unlinkSync(src);
-  return { file: join(backlogDir, "discovered", "archive", name) };
+  return { file: join(backlogDir, inbox, "archive", name) };
 }
 
 // Output of hooks/stranded-roadmap.sh: one `branch<TAB>pr-state<TAB>age-days<TAB>path,path` line

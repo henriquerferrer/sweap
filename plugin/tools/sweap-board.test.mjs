@@ -1057,7 +1057,7 @@ test("buildMilestoneCard: derives the plan even when the run recorded NOTHING", 
 });
 
 // --- the discovered inbox -------------------------------------------------------
-import { writeDiscovered, loadDiscovered, promotionTarget, nextItemId, archiveDiscovered, parseStranded, DISCOVERED_KINDS } from "./sweap-board.lib.mjs";
+import { writeDiscovered, loadDiscovered, promotionTarget, nextItemId, archiveDiscovered, archiveIdea, parseStranded, DISCOVERED_KINDS } from "./sweap-board.lib.mjs";
 
 test("writeDiscovered: hash-suffixed, create-only, kind/why required, same title twice never collides", () => {
   const dir = fixture({ "CLAUDE.md": "## sweap config\n" });
@@ -1126,6 +1126,48 @@ test("archiveDiscovered moves the note with its provenance appended; create-only
   writeFileSync(join(dir, "roadmap/discovered/gap-abc123.md"), "---\ntitle: Gap\n---\n");
   assert.throws(() => archiveDiscovered(dir, "roadmap/", "gap-abc123.md", { promotedTo: "F1.14" }), /EEXIST/, "never clobbers a prior archive record");
   assert.throws(() => archiveDiscovered(dir, "roadmap/", "gap-abc123.md", {}), /promotedTo, declined or resolved required/);
+  rmSync(dir, { recursive: true });
+});
+
+test("archiveIdea records the answer in the idea and moves it; refuses no answer, a file with no frontmatter, and a second archive", () => {
+  const dir = fixture({
+    "roadmap/ideas/sms-backup.md": "---\ntitle: SMS backup\ncreated: 2026-11-25T10:00:00.000Z\n---\n\nmaybe\n",
+    "roadmap/ideas/crlf.md": "---\r\ntitle: CRLF\r\n---\r\n\r\nbody\r\n",
+    "roadmap/ideas/junk.md": "no frontmatter\n",
+  });
+  const r = archiveIdea(dir, "roadmap/", "roadmap/ideas/sms-backup.md", { declined: "not  needed\n while one provider is enough" });
+  assert.equal(r.file, join("roadmap/", "ideas", "archive", "sms-backup.md"));
+  assert.ok(!existsSync(join(dir, "roadmap/ideas/sms-backup.md")));
+  assert.equal(readFileSync(join(dir, r.file), "utf8"), "---\ntitle: SMS backup\ncreated: 2026-11-25T10:00:00.000Z\ndeclined: not needed while one provider is enough\n---\n\nmaybe\n");
+  const c = archiveIdea(dir, "roadmap/", "crlf.md", { promotedTo: "F20.1, F20.2" });
+  assert.equal(parseFrontmatter(readFileSync(join(dir, c.file), "utf8")).fm.promoted_to, "F20.1, F20.2", "a CRLF file still gets its answer");
+  assert.throws(() => archiveIdea(dir, "roadmap/", "junk.md", { declined: "x" }), /no frontmatter/);
+  assert.ok(existsSync(join(dir, "roadmap/ideas/junk.md")), "a refused idea stays in the inbox");
+  assert.throws(() => archiveIdea(dir, "roadmap/", "junk.md", { promotedTo: "  " }), /promotedTo or declined required/);
+  // An empty block still takes the answer, and a `---` rule in the body is not mistaken for its end.
+  writeFileSync(join(dir, "roadmap/ideas/empty.md"), "---\n---\nbody\n---\nmore\n");
+  const e = archiveIdea(dir, "roadmap/", "empty.md", { promotedTo: "F1.1" });
+  assert.equal(readFileSync(join(dir, e.file), "utf8"), "---\npromoted_to: F1.1\n---\nbody\n---\nmore\n");
+  writeFileSync(join(dir, "roadmap/ideas/dashes.md"), "---\ntitle: x\n----\nbody\n");
+  assert.throws(() => archiveIdea(dir, "roadmap/", "dashes.md", { declined: "x" }), /no frontmatter/, "`----` does not close a block");
+  writeFileSync(join(dir, "roadmap/ideas/sms-backup.md"), "---\ntitle: SMS backup\n---\n");
+  assert.throws(() => archiveIdea(dir, "roadmap/", "sms-backup.md", { declined: "again" }), /EEXIST/, "never clobbers a prior answer");
+  rmSync(dir, { recursive: true });
+});
+
+test("archiveDiscovered refuses a note with no frontmatter instead of moving it without its record", () => {
+  const dir = fixture({ "roadmap/discovered/junk.md": "no frontmatter\n" });
+  assert.throws(() => archiveDiscovered(dir, "roadmap/", "junk.md", { declined: "parked: x" }), /no frontmatter/);
+  assert.throws(() => archiveDiscovered(dir, "roadmap/", "junk.md", { promotedTo: "  " }), /promotedTo, declined or resolved required/, "a blank answer is no answer");
+  assert.ok(existsSync(join(dir, "roadmap/discovered/junk.md")));
+  rmSync(dir, { recursive: true });
+});
+
+test("writeIdea never reuses a filename already in ideas/archive/", () => {
+  const dir = fixture({ "roadmap/ideas/archive/sms-backup.md": "---\ntitle: SMS backup\ndeclined: x\n---\n" });
+  const w = writeIdea(dir, "roadmap/", { title: "SMS backup", now: Date.parse("2026-12-22T10:00:00Z") });
+  assert.equal(w.file, join("roadmap/", "ideas", "sms-backup-2.md"));
+  assert.doesNotThrow(() => archiveIdea(dir, "roadmap/", w.file, { declined: "still not needed" }));
   rmSync(dir, { recursive: true });
 });
 
