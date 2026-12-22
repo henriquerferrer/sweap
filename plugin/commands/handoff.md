@@ -81,6 +81,10 @@ touch any other status. A `[blocked]` item is a *question* awaiting a
    which *Done when* clauses you checked and what the check printed, which you
    could not check, and whether anything differed from the steps. Their answer
    is what the DONE note records, so it is asked even when every check passed.
+   A failed *Done when* clause means step 5, not a note. Anything else they
+   report the product doing wrong, or a new want, goes to a note or an idea by
+   `/sweap:walkthrough`'s outlet table, with `by: owner (<id> hand-off)`; a note
+   of what you noticed yourself takes your branch name as `by`.
    Then, in a worktree (never on `main`): flip the item file to
    `status: done`, keeping the `handoff:` key and
    the `## Hand-off` section as the record of what was done, and add a

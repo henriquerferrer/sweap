@@ -118,9 +118,10 @@ review is asked for:
    work only a human un-parks (playbook "Deferred items"): flip it to `todo` with a
    real spec, re-spec it, or drop it; never archive a follow-up an audit record
    names.
-   And the **idea inbox** (`<backlog.dir>ideas/*.md`, if any) as
-   read-only context — ideas captured from the board awaiting triage. Fold the
-   relevant ones into the brainstorm; do not copy them into items verbatim.
+   And the **idea inbox** (`<backlog.dir>ideas/*.md`): every idea gets one of
+   two answers this session — the item(s) it becomes, here or in a named
+   milestone (write a spec; never copy the idea verbatim), or a drop with the
+   human's reason. "Not now" is no answer: the idea stays and is asked again.
    And the **discovered inbox** (`<backlog.dir>discovered/*.md`): every
    `kind: direction` note is THIS command's to decide — it is a scope question
    a worker correctly refused to answer alone mid-run — and any `kind: gap`
@@ -207,8 +208,9 @@ review is asked for:
    missed, each with a recommended default. Flag; never rewrite or expand scope.
 3. **Reconcile** — after the human answers the forks, write one item file per
    drafted item under `backlog.dir`,
-   move every triaged idea file from `<backlog.dir>ideas/` to
-   `<backlog.dir>ideas/archive/` (provenance preserved, inbox drained — untriaged
+   archive every answered idea through the lib —
+   `archiveIdea(projectDir, backlogDir, <file>, { promotedTo: <id>[, <id>] })` or
+   `{ declined: <the human's reason> }` — so the idea carries its answer (unanswered
    ideas stay put, and any that are still UNTRACKED get committed where they sit:
    this PR is the backstop for ideas captured by the board's Ideas form, which
    writes over HTTP with no session and so can never open a PR of its own),

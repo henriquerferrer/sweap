@@ -353,15 +353,12 @@ hazard.
 - **`roadmap/ideas/`** — the **idea inbox**: free-form idea files (frontmatter
   `title:` + `created:` only — no id, no status) captured from the sweap-board
   page's Ideas form or the `/sweap:idea` command. Invisible to lint, dep resolution,
-  and the frontier (like `archive/`). `/sweap:roadmap`'s decide phase surfaces them
-  as read-only context; reconcile moves triaged ones to
-  `roadmap/ideas/archive/`. **Idea files are committed, not scratch** — see the
-  sweep rule under End-of-run hygiene. They were untracked-until-triaged until
-  2026-08-19, which lost the difference between "captured" and "still on one
-  disk": a consumer carried three uncommitted ideas for up to three days while
-  sessions, following their own judgment, committed untriaged ones into
-  unrelated PRs anyway (2 of the 3 times an idea ever reached git). A rule the
-  agents override two thirds of the time is the defect.
+  and the frontier (like `archive/`). `/sweap:roadmap` gives every idea an answer
+  (its item ids, or a drop with the human's reason), which `archiveIdea` writes
+  into the file as it moves to `roadmap/ideas/archive/`; an unanswered idea stays
+  and is asked again. **Idea files are committed, not scratch** — see the sweep
+  rule under End-of-run hygiene: until 2026-08-19 they stayed untracked until
+  triaged, and sessions committed them into unrelated PRs anyway.
 - **`roadmap/discovered/`** — the **discovered inbox**: work an agent noticed
   while on something else, written at the moment of discovery as a *note* —
   no id, no status, no spec; frontmatter `title:`, `kind:`, `discovered_from:`,

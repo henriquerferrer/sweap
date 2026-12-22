@@ -142,7 +142,7 @@ queues sweap already drains. **`/sweap:walkthrough` mints no item files itself:*
 
 Use the lib snippets exactly as the playbook's "Discovered work" section and
 `/sweap:idea` step 4 give them — `writeDiscovered` and `writeIdea` are create-only and
-own the format. **When unsure, `direction`**: a human un-deciding a gap costs a
+own the format; a note of what the owner saw gets `by: owner (<M> walkthrough)`. **When unsure, `direction`**: a human un-deciding a gap costs a
 minute, an agent deciding direction costs a milestone.
 
 **Why not an idea file by default.** The `ui-design` skill §9 is explicit:
