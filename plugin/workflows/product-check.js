@@ -635,12 +635,26 @@ const cleanup = async () => {
 // A project with no product surface: one line, not red.
 // The bundle crosses one agent as text, so it carries a digest of itself: unpack
 // recomputes it and refuses a copy that dropped a note or cut the report.
+// Written only when unpack printed its own success line: a stage that returned
+// "FAILED: … command not found: sweap-product-check" once counted as written
+// (a consumer's first check, 2026-12-22, a stale plugin bin on PATH), and the
+// report was in no file. A resume replays that same reply, so the fix is to
+// rerun unpack itself, from a session that has the plugin's current bin/.
 const writeAndFinish = async (bundle, label) => {
   const text = JSON.stringify(bundle)
+  const unpack = `sweap-product-check unpack ${P.dir} ${digestOf(text)}`
   const w = await callAs('stage',
-    `Write the product check's results to its state directory. Use the Write tool to create ${P.dir}/bundle.json with EXACTLY the JSON below, byte for byte (do not reformat, summarise or fix it), then run \`sweap-product-check unpack ${P.dir} ${digestOf(text)}\` and return its last line. If unpack says the digest does not match, write the file again from the JSON below and rerun it once.\n\n${text}`,
+    `Write the product check's results to its state directory. Use the Write tool to create ${P.dir}/bundle.json with EXACTLY the JSON below, byte for byte (do not reformat, summarise or fix it), then run \`${unpack}\` and return its last line. If unpack says the digest does not match, write the file again from the JSON below and rerun it once.\n\n${text}`,
     { label, phase: 'Report', effort: 'low' }
   )
+  const finish = `If ${P.dir}/report.md exists and its status.json says finished: true, it was written after all: land it. Otherwise, if ${P.dir}/bundle.json exists, run \`${unpack}\` from a session whose sweap plugin is current (/reload-plugins or a fresh session); if it does not, resume this run once by run id`
+  if (!w.ok) return { ...w, why: `${w.why}. ${finish}` }
+  const said = typeof w.value === 'string' ? w.value : JSON.stringify(w.value)
+  // unpack prints the joined, normalised path: compare normalised paths.
+  const norm = (d) => String(d).replace(/\/\.(?=\/|$)/g, '').replace(/\/{2,}/g, '/').replace(/\/+$/, '')
+  const line = `written ${norm(P.dir)}/report.md`
+  const printed = said.split('\n').some((l) => { const m = l.trim().replace(/^`+|`+$/g, '').trim().match(/^written (\S+)$/); return !!m && norm(m[1]) === line.slice(8) })
+  if (!printed) return { ok: false, why: `unpack did not say it wrote the report (the stage returned: ${oneLine(said, 200)}). ${finish}` }
   return w
 }
 if (P.surface === 'none') {
@@ -657,7 +671,7 @@ if (P.surface === 'none') {
   const status = { milestone: M, sha: P.sha, sha7, date: P.date, finished: true, status: 'no-surface', live: live.status, live_kind: live.kind, live_reason: live.reason, report_name: `${M}-${P.date}.md`, audit_expected: A.launched_by !== 'hand', final: !!P.final, notify: null, landed_pr: null, counts: stateCounts([], []), notes: 0, tasks_blob: P.tasks_blob || '' }
   const w = await writeAndFinish({ status, report, notes: [], tasks_md: '' }, 'write')
   await cleanup()
-  return { status: 'no-surface', milestone: M, sha: P.sha, state_dir: P.dir, report_path: `${P.dir}/report.md`, live: live.status, reason: live.reason, written: w.ok, report }
+  return { status: 'no-surface', milestone: M, sha: P.sha, state_dir: P.dir, report_path: `${P.dir}/report.md`, live: live.status, reason: live.reason, written: w.ok, ...(w.ok ? {} : { write_failed: w.why }), report }
 }
 
 // ---------------------------------------------------------------------------
@@ -959,7 +973,7 @@ const statusJson = {
 }
 const tasksMd = renderTasks(M, P.date, tasks, prev.dropped_goals || P.prev.dropped_goals || [])
 const written = await writeAndFinish({ status: statusJson, report, notes, tasks_md: tasksMd }, 'write')
-if (!written.ok) log(`⚠ the report could not be written to ${P.dir}: ${written.why} — it is in this run's return value; resume the run to write it`)
+if (!written.ok) log(`⚠ the report could not be written to ${P.dir}: ${written.why} — it is also in this run's return value`)
 
 // ---------------------------------------------------------------------------
 phase('Cleanup')
@@ -969,7 +983,7 @@ return {
   status, milestone: M, sha: P.sha, key: `${M}-${sha7}`, state_dir: P.dir, report_path: `${P.dir}/report.md`, report_name: reportName,
   live: live.status, live_reason: live.reason, counts, arms: stats,
   notes: { gap: notes.filter((n) => n.action === 'gap').length, direction: notes.filter((n) => n.action === 'direction').length, close: notes.filter((n) => n.action === 'close').length },
-  diff: D.failed ? `failed: ${D.failed}` : prev.sha ? 'ok' : 'baseline', lost_arms: lostArms, written: written.ok, notify,
+  diff: D.failed ? `failed: ${D.failed}` : prev.sha ? 'ok' : 'baseline', lost_arms: lostArms, written: written.ok, ...(written.ok ? {} : { write_failed: written.why }), notify,
   // Journaled with the run: a resume re-delivers it even if the write failed.
   report,
 }

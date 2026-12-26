@@ -8,7 +8,7 @@ export const meta = {
     { title: 'Implement', detail: 'one fresh implementer per item; it exits when its branch is committed' },
     { title: 'Review', detail: 'a fresh reviewer the script dispatches (and a security reviewer when tagged), a fresh fixer per needs-work, then push and PR' },
     { title: 'Merge', detail: 'a small watcher drives sweap-merge watch to a terminal word and verifies the flip' },
-    { title: 'Fix', detail: 'a fresh fixer per red, with every prior round in hand; three distinct root-cause attempts, then blocked' },
+    { title: 'Fix', detail: 'a fresh fixer per red, with every prior round in hand; three distinct root-cause attempts, then a person; a spec question lands a blocked flip' },
   ],
 }
 
@@ -179,6 +179,7 @@ const IMPLEMENT = {
     premises: { type: 'string', description: 'which item premises were verified against the code, which were stale, and what was done about each' },
     notes_filed: { type: 'array', items: { type: 'string' } },
     question: { type: ['string', 'null'], description: 'the blocking question, verbatim, when outcome is blocked' },
+    answer_already_in: { type: 'boolean', description: 'true only when resuming an open PR whose branch already carries the answer: nothing was changed' },
     report: { type: 'string' },
   },
 }
@@ -231,7 +232,7 @@ const PUBLISH = {
   required: ['outcome', 'pr', 'report'],
   properties: {
     outcome: { enum: ['pr-open', 'failed'] },
-    pr: { type: ['number', 'null'] },
+    pr: { type: ['number', 'null'], minimum: 1, description: 'the number gh printed for the PR; null when none was opened' },
     branch: { type: 'string', description: 'the branch the PR is from (the flip stage names its own)' },
     worktree: { type: 'string' },
     report: { type: 'string' },
@@ -327,14 +328,16 @@ Map each worktree, PR and plan to the backlog item id it belongs to (the branch 
 
 const scopePrompt = () => `You are the SCOPE stage of an unattended run. Run \`sweap-frontier\` from the primary checkout (the sweap plugin's bin/ is on PATH; if the command is missing or fails, set \`command_missing\` true and return an empty frontier). It prints the runnable todo items in drain order as JSON. Return the frontier as printed, in its order, with each item's followupOf, reviewDimensions and answeredQuestion as printed, and the malformed list as printed. When the output is too long to show and is saved to a file, Read that file and copy all of it: a frontier cut short reads as drained. Read no other file; do not filter, reorder or judge the items — the run decides what to pick. Return the JSON only.`
 
-const implementPrompt = (item, resume, prior) => `${READ_FIRST} Then read the playbook between \`<!-- worker-brief:begin -->\` and \`<!-- worker-brief:end -->\`: that brief binds you.
+const implementPrompt = (item, resume, prior, open = null) => `${READ_FIRST} Then read the playbook between \`<!-- worker-brief:begin -->\` and \`<!-- worker-brief:end -->\`: that brief binds you.
 
 You are the IMPLEMENTER for backlog item ${item.id}, and only that item. You drive it from its item file to a COMMITTED branch in its worktree, then you exit. You do not review, push, open the PR, merge or watch CI: after you return the run dispatches a fresh reviewer against your branch, a fixer per finding, and a watcher. You never run \`sweap-merge\`, never \`gh pr merge\`, never touch \`.github/\`, never commit in the primary checkout, never push to the default branch. Never dispatch an agent, never start the code-review or security-review skill, and never leave anything running in the background: whatever outlives your return is delivered to nobody, or wakes a second copy of you that writes into a branch the run is already reviewing (a consumer run, 2026-09-25: four items came back failed and two PRs opened unreviewed this way).
 
-Item file: \`<backlog dir>/${item.id}.md\` — the item file IS the spec (Surface, Interfaces, Out of scope, Acceptance).${item.answeredQuestion ? ` It still carries a \`blocked:\` key: that is the ANSWERED question /sweap:unblock left in place, and the answer is in the file. The item is runnable; do not escalate it as blocked.` : ''}
+Item file: \`<backlog dir>/${item.id}.md\` — the item file IS the spec (Surface, Interfaces, Out of scope, Acceptance).${item.answeredQuestion ? ` It still carries a \`blocked:\` key: that is the ANSWERED question /sweap:unblock left in place, and the answer is in the file. The item is runnable; do not escalate it as blocked.` : ''}${open ? `
+
+Its PR #${open.number} (branch \`${open.branch}\`) was opened before the question was answered. Resume THAT branch: its worktree${open.worktree ? ` (${open.worktree})` : ''}, or add one for the branch if none exists — never a new branch, never a new PR. First \`git fetch origin && git merge origin/${CTX.base}\` in the worktree: the base's copy of the item file holds the answer, so where the item file conflicts take the base's copy, then set \`status: done\` again only once the work meets it. Then apply the answer to the code and its tests, and return \`committed\` only when the branch does what the answer says. The run reviews the branch again before the PR moves. If an earlier run already did all of this (the base's item file is merged in and the branch does what the answer says), change nothing and return \`committed\` with \`answer_already_in\` true.` : ''}
 
 Resume state from the start of the run (change nothing you were not told to): ${JSON.stringify(resume)}
-If a worktree already exists for ${item.id}, RESUME it — read its plan, its diff and its uncommitted files before writing a line, and continue from where it stopped; a branch that is already built and committed is simply returned as \`committed\`. Never create a second worktree for the same item. If the worktree's test database was dropped, recreate it the way CLAUDE.md says; never discard uncommitted work.
+If a worktree already exists for ${item.id}, RESUME it — read its plan, its diff and its uncommitted files before writing a line, and continue from where it stopped; a branch that is already built and committed is simply returned as \`committed\`${item.answeredQuestion ? ' once the answer is applied to it' : ''}. Never create a second worktree for the same item. If the worktree's test database was dropped, recreate it the way CLAUDE.md says; never discard uncommitted work.
 
 ${prior.length ? `Earlier items in this run reported (read for premises that changed under you — a merged item's claims rot within hours, so re-derive any line numbers or surfaces it moved from the code, never from the item file):\n${prior.map((p) => `- ${p.id}: ${p.summary}`).join('\n')}\n` : ''}
 Order of work:
@@ -396,9 +399,18 @@ Return the JSON only: outcome \`pr-open\` with the PR number, or \`failed\` with
 // the default branch, so the item reads blocked (the frontier stops listing it,
 // the goal can stop, /sweap:unblock accepts it) and no unreviewed code rides along.
 // The item's work branch stays in its worktree for the resume after /sweap:unblock.
-const flipPrompt = (item, question, notes = []) => `Land a BLOCKED flip for backlog item ${item.id}, and nothing else. From the primary checkout: \`git fetch origin\`, then \`git worktree add <the worktree path CLAUDE.md or the playbook names for this project>-blocked -b chore/${slug(item.id)}-blocked origin/${CTX.base}\`. In that worktree edit ONLY \`${CTX.backlog}/${item.id}.md\`: \`status: blocked\` and a \`blocked:\` key holding the question below verbatim; keep every other key and section. Commit only that file (one call).${notes.length ? ` Then, in that same -blocked worktree: ${notesStep(item, notes, '<that -blocked worktree>', `chore/${slug(item.id)}-blocked`).replace(/^First, inside [^,]*, /, '')}` : ''} Push in its own call, plainly: \`git push -u origin chore/${slug(item.id)}-blocked\`. Then \`gh pr create\` (never \`--repo\`/\`-R\`) titled \`chore(${item.id}): blocked — <the question, shortened>\`, the body stating the question verbatim. Never touch the item's work branch or its worktree.
+// A merge-wait fixer's question used to be flipped on the code PR's own branch,
+// which never merges while it is red: on the base the item still read todo, and
+// a consumer's run reported "drained" over it (2026-12-25).
+const flipPrompt = (item, question, notes = [], codePr = null) => `Land a BLOCKED flip for backlog item ${item.id}, and nothing else. From the primary checkout: \`git fetch origin\`, then \`git worktree add <the worktree path CLAUDE.md or the playbook names for this project>-blocked -b chore/${slug(item.id)}-blocked origin/${CTX.base}\`. In that worktree edit ONLY \`${CTX.backlog}/${item.id}.md\`: \`status: blocked\` and a \`blocked:\` key holding the question below verbatim; keep every other key and section. Commit only that file (one call).${notes.length ? ` Then, in that same -blocked worktree: ${notesStep(item, notes, '<that -blocked worktree>', `chore/${slug(item.id)}-blocked`).replace(/^First, inside [^,]*, /, '')}` : ''} Push in its own call, plainly: \`git push -u origin chore/${slug(item.id)}-blocked\`. Then \`gh pr create\` (never \`--repo\`/\`-R\`) titled \`chore(${item.id}): blocked — <the question, shortened>\`, the body stating the question verbatim${codePr ? `, then the line "The item's work is in PR #${codePr}, which stays open for the resume after /sweap:unblock"` : ''}. Never touch the item's work branch or its worktree.
 Question: ${question}
 Return the JSON only: outcome \`pr-open\` with the PR number, branch and worktree; or \`failed\` with what refused.`
+
+// A stage that opened a PR but returned no number (an agent once returned its
+// result in the same turn as `gh pr create`, before gh answered, as `pr: 0`)
+// would leave that PR open and unwatched. The branch names it, so look it up.
+const FOUND = { type: 'object', required: ['pr', 'report'], properties: { pr: { type: ['number', 'null'] }, report: { type: 'string' } } }
+const findPrPrompt = (item, branch) => `From the primary checkout run \`gh pr list --head ${branch} --state open --json number,title,url\` (never \`--repo\`/\`-R\`). The branch is ${item.id}'s own: return the number of the open PR from it, or null when there is none. Change nothing. Return the JSON only: pr, report (the command's output).`
 
 // Review → fix → review, then security when tagged. A dead reviewer or fixer
 // stops the run like any dead agent: nothing here is pushed without a verdict.
@@ -495,7 +507,7 @@ ${watch.failure || '(none captured — collect it yourself: gh pr checks, gh run
 
 ${rounds.length ? `Earlier fix rounds on this PR, oldest first — a repeat of any of these is not a new attempt:\n${rounds.map((r, i) => `- round ${i + 1} (${r.outcome}): ${r.summary}`).join('\n')}\n` : ''}
 Rules: work only in the worktree; a red check is a finding first — read the log before touching code; find the ROOT CAUSE; never edit, skip or quarantine a test to make it pass; a pre-existing test may change only with evidence of what the un-edited test does against the fix, put to the reviewer by name. Verify the fix at the layer that failed, by name; not the full e2e suite (the brief's exceptions only, and never while a CI job runs on this machine). If the class is \`starved\` (a job cancelled at its timeout with zero failing assertions): verify nothing heavy is running on this machine (\`pgrep -fl 'turbo|playwright|vitest'\` is empty), then re-arm with an EMPTY commit whose message says it re-arms after runner starvation and why; do not touch the diff. Commit in one call; push in its own call: \`git push origin ${impl.branch}\` and nothing else. Return \`pushed\`.
-If after this round the same root cause has been tried three distinct ways across rounds, or the spec is the problem: set the item \`status: blocked\` with the question verbatim, commit and push that flip on this branch, and return \`blocked\` with the question. Return the JSON only.`
+If the SPEC is the problem — the failure shows the item asks for something no correct fix can satisfy, and only the human can say which way it goes — commit and push nothing this round and return \`blocked\` with the question verbatim. Do not edit the item's status: the run lands the flip in a PR of its own off the default branch, and this PR stays open for the resume. A red you cannot fix that is not a spec question (the host, the runners, the same root cause tried three distinct ways across rounds) is \`gave-up\` with what you tried, never \`blocked\`: the run leaves the PR open for a person. Return the JSON only.`
 
 // ---------------------------------------------------------------------------
 // The loop.
@@ -503,6 +515,26 @@ const merged = [], blocked = [], needsHuman = [], failed = [], malformed = []
 const attempted = new Set()
 const priorReports = []
 let stopped = null
+// The PR a stage opened: its number, or the open PR its branch names when it
+// returned none. A dead lookup stops the run like any dead agent.
+const prOf = async (item, value, branch) => {
+  if (!value || value.outcome !== 'pr-open') return { pr: null }
+  if (Number.isInteger(value.pr) && value.pr >= 1) return { pr: value.pr }
+  const look = await callPlugin('run-stage', findPrPrompt(item, branch), { label: `find-pr ${item.id}`, phase: 'Review', schema: FOUND, model: SMALL_MODEL, effort: EFFORT })
+  if (!look.ok) return { stop: `${item.id}: ${look.why}` }
+  return { pr: Number.isInteger(look.value.pr) && look.value.pr >= 1 ? look.value.pr : null }
+}
+// Every blocked outcome lands here: the implementer's, a review or security
+// fixer's, and a merge-wait fixer's (whose code PR stays open: codePr).
+const landFlip = async (item, question, notes = [], codePr = null) => {
+  const flipped = await callPlugin('run-stage', flipPrompt(item, question, notes, codePr), { label: `flip ${item.id}`, phase: 'Review', schema: PUBLISH, model: SMALL_MODEL, effort: EFFORT })
+  if (!flipped.ok) return { stop: `${item.id}: ${flipped.why}` }
+  const branch = flipped.value.branch || `chore/${slug(item.id)}-blocked`
+  const found = await prOf(item, flipped.value, branch)
+  if (found.stop) return found
+  if (found.pr) return { pr: found.pr, question, impl: { outcome: 'blocked', pr: found.pr, branch, worktree: flipped.value.worktree || '' } }
+  return { pr: null, question: `${question} (the blocked flip did not land: ${flipped.value.report})` }
+}
 if (ARGS.bad_args) return { merged, blocked, needs_human: needsHuman, skipped: [], failed, stopped: `args was a string that is not valid JSON — pass an object: ${ARGS.bad_args.slice(0, 200)}` }
 
 phase('Resume')
@@ -552,8 +584,24 @@ while (count < MAX_ITEMS) {
   log(`item ${item.id} (${count + 1}${Number.isFinite(MAX_ITEMS) ? `/${MAX_ITEMS}` : ''})`)
 
   let impl
-  const already = openPrFor(resume, item.id)
-  if (already) {
+  // A blocked flip left open by an earlier run is watched as the flip it is:
+  // never resumed as the item's code, never flipped again.
+  const flipBranch = `chore/${slug(item.id)}-blocked`
+  const openFlip = (resume.open_prs || []).find((p) => p && p.branch === flipBranch)
+  const already = openFlip ? null : openPrFor(resume, item.id)
+  if (openFlip) {
+    log(`item ${item.id}: its blocked flip PR #${openFlip.number} is still open — straight to the watcher`)
+    impl = { outcome: 'blocked', pr: openFlip.number, branch: flipBranch, worktree: '', question: `(an earlier run's blocked flip, PR #${openFlip.number}, is still open: the question is in its item file)`, report: '' }
+  } else if (already && item.answeredQuestion) {
+    // The question was answered while its PR stayed open. The answer is in the
+    // base's item file, never in the PR: the watcher alone would merge the PR
+    // as it was asked, or report it behind, and no agent would read the answer.
+    log(`item ${item.id}: PR #${already.number} is open and its question was answered — the implementer applies the answer, then review`)
+    const implemented = await call(implementPrompt(item, resume, priorReports, already), { label: `implement ${item.id}`, phase: 'Implement', schema: IMPLEMENT, model: MODEL, effort: EFFORT, agentType: 'general-purpose' })
+    if (!implemented.ok) { stopped = `${item.id}: ${implemented.why}`; break }
+    impl = implemented.value
+    if (impl.outcome === 'committed' && impl.answer_already_in === true) impl = { outcome: 'pr-open', pr: already.number, branch: already.branch, worktree: impl.worktree || already.worktree, resumed: true, red_green: '', review_rounds: null, report: `resumed open PR #${already.number}: the answer is already in it` }
+  } else if (already) {
     log(`item ${item.id}: PR #${already.number} is already open — straight to the watcher`)
     impl = { outcome: 'pr-open', pr: already.number, branch: already.branch, worktree: already.worktree, resumed: true, red_green: '', review_rounds: null, report: `resumed open PR #${already.number}` }
   } else {
@@ -577,19 +625,22 @@ while (count < MAX_ITEMS) {
     else {
       const published = await callPlugin('run-stage', publishPrompt(item, impl, reviewed.record, reviewed.notes), { label: `publish ${item.id}`, phase: 'Review', schema: PUBLISH, model: SMALL_MODEL, effort: EFFORT })
       if (!published.ok) { stopped = `${item.id}: ${published.why}`; break }
-      if (published.value.outcome !== 'pr-open' || !published.value.pr) { failed.push({ id: item.id, why: `reviewed but not published: ${published.value.report}` }); count++; continue }
-      impl = { ...impl, outcome: 'pr-open', pr: published.value.pr, review_rounds: reviewed.review_rounds }
+      const found = await prOf(item, published.value, impl.branch)
+      if (found.stop) { stopped = found.stop; break }
+      if (!found.pr) { failed.push({ id: item.id, why: `reviewed but not published: ${published.value.report}` }); count++; continue }
+      impl = { ...impl, outcome: 'pr-open', pr: found.pr, review_rounds: reviewed.review_rounds }
     }
   }
   if (question !== null) {
     let pr = impl.outcome === 'blocked' ? impl.pr : null
     if (!pr) {
-      const flipped = await callPlugin('run-stage', flipPrompt(item, question, flipNotes), { label: `flip ${item.id}`, phase: 'Review', schema: PUBLISH, model: SMALL_MODEL, effort: EFFORT })
-      if (!flipped.ok) { stopped = `${item.id}: ${flipped.why}`; break }
-      if (flipped.value.outcome === 'pr-open' && flipped.value.pr) { pr = flipped.value.pr; impl = { outcome: 'blocked', pr, branch: flipped.value.branch || `chore/${slug(item.id)}-blocked`, worktree: flipped.value.worktree || '' } }
-      else question = `${question} (the blocked flip did not land: ${flipped.value.report})`
+      const codePr = already && item.answeredQuestion ? already.number : null
+      const landed = await landFlip(item, question, flipNotes, codePr)
+      if (landed.stop) { stopped = landed.stop; break }
+      question = landed.question
+      if (landed.pr) { pr = landed.pr; impl = landed.impl }
     }
-    blocked.push({ id: item.id, pr, question })
+    blocked.push({ id: item.id, pr, question, ...(already && item.answeredQuestion ? { code_pr: already.number } : {}) })
     if (!pr) { count++; continue }
   }
   if (!impl.pr) {
@@ -620,7 +671,26 @@ while (count < MAX_ITEMS) {
     const fixed = await call(fixPrompt(item, impl, watch, rounds), { label: `fix ${item.id} #${rounds.length + 1}`, phase: 'Fix', schema: FIX, model: MODEL, effort: EFFORT, agentType: 'general-purpose' })
     if (!fixed.ok) { stopped = `${item.id}: ${fixed.why}`; break }
     rounds.push(fixed.value)
-    if (fixed.value.outcome !== 'pushed') { if (fixed.value.outcome === 'blocked') blocked.push({ id: item.id, pr: impl.pr, question: fixed.value.question }); break }
+    if (fixed.value.outcome === 'blocked' && impl.outcome !== 'blocked') {
+      // A spec question on a red code PR: land the flip off the base and watch
+      // THAT to merge; the code PR stays open for the resume after /sweap:unblock.
+      const codePr = impl.pr
+      const landed = await landFlip(item, fixed.value.question || fixed.value.summary, [], codePr)
+      if (landed.stop) { stopped = landed.stop; break }
+      blocked.push({ id: item.id, pr: landed.pr, question: landed.question, code_pr: codePr })
+      if (!landed.pr) break
+      impl = landed.impl
+      rounds.length = 0
+      previous = ''
+      watchMismatch = 0
+      continue
+    }
+    if (fixed.value.outcome === 'blocked') {
+      // The red PR IS the blocked flip: never a flip of a flip. A person reads it.
+      needsHuman.push({ id: item.id, pr: impl.pr, word: watch.word, class: watch.class, reason: `the blocked flip's PR is red and its fixer asked: ${fixed.value.question || fixed.value.summary}`, fix_rounds: rounds.length, last_failure: watch.failure || '' })
+      break
+    }
+    if (fixed.value.outcome !== 'pushed') break
     previous = `${rounds.length} fix round(s) pushed; last: ${fixed.value.summary}`
     watchMismatch = 0
   }

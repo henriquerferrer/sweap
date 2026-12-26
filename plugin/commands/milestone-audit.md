@@ -242,9 +242,12 @@ runs unattended at every milestone end, here, and its method lives in the
    the check returns — `report`, `partial`, `no-surface`, `already-done` or
    `stopped` with a reason — append its status to that line
    (`... <run id> <status>`), and say its status, live status and report path in
-   the summary. A `stopped` one, or one that returns `written: false` (its
-   report is only in the return value), is resumed once by run id; stopped
-   again, record the reason and move on. If its return carries `notify` (text:
+   the summary. A `stopped` one is resumed once by run id; stopped again,
+   record the reason and move on. One that returns `written: false` is not
+   resumed blindly (a resume replays the same failed reply): do what its
+   `write_failed` says — run the `sweap-product-check unpack` line it names
+   after `/reload-plugins`, or resume once when it says bundle.json is
+   absent — then land it as below. If its return carries `notify` (text:
    two live arms in a row that did not run, or the last milestone's notes), say
    it in the summary; the check already raised it as a desktop notification
    when it wrote its report, so do not send it again.

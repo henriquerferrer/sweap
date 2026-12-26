@@ -240,7 +240,7 @@ test("openPrFor: an open PR for the item (by the Resume mapping or by branch) se
   assert.equal(openPrFor(mis, "F13.20").number, 420);
   assert.equal(openPrFor({ open_prs: [{ number: 7, branch: "hotfix/typo", item: "F13.2" }] }, "F13.2").number, 7, "a branch outside the shape falls back to the mapping");
   assert.equal(openPrFor({}, "F13.6"), null);
-  assert.match(SRC, /const already = openPrFor\(resume, item\.id\)/);
+  assert.match(SRC, /const already = openFlip \? null : openPrFor\(resume, item\.id\)/);
   assert.match(SRC, /watch\.word === 'merged' && watch\.status_done === 'no'\)/, "a PR that merged without the item reading done is a person's to read, never recorded as merged — resumed or published by the script");
   assert.match(SRC, /const wtOf = \(impl\) => impl\.worktree \|\|/, "a resumed PR with no known worktree tells the watcher and the fixer to add one, never to use the primary checkout");
 });
@@ -596,4 +596,121 @@ test("an install without the new agents stops at Resume with the fix in the reas
   const missing = await simulate({ resume: (n, opts) => new Error(`Agent type '${opts.agentType}' not found. Available agents: general-purpose, Explore`) });
   assert.deepEqual(missing.labels, ["resume", "resume"], "both names are tried, then the run stops");
   assert.match(missing.out.stopped, /run-stage agent is not installed[\s\S]*\/reload-plugins or restart Claude Code/);
+});
+
+// 0.56.0 — the blocked paths of the merge wait, and an answered item whose PR stayed open.
+const redThenMerged = (redPr) => (n, opts) => {
+  const pr = Number(opts.label.split("#")[1]);
+  if (pr === redPr) return { word: "failed", class: "red", reason: "checks red", pr, watch_calls: 1, failure: "spec x failed" };
+  return { word: "merged", reason: "merged", pr, watch_calls: 1, status_done: pr === 77 ? "no" : "yes", cleanup: "clean" };
+};
+
+test("a merge-wait fixer's spec question lands a flip PR off the default branch and watches it; the code PR stays open and is named", async () => {
+  const r = await simulate({ watch: redThenMerged(42), fix: () => ({ outcome: "blocked", summary: "spec", question: "May these six tests change?" }) });
+  assert.deepEqual(r.labels.slice(-5), ["watch #42", "fix F1.1 #1", "flip F1.1", "watch #77", "scope #2"], "the flip is landed and watched to merge, like every other blocked outcome");
+  assert.deepEqual(r.out.blocked, [{ id: "F1.1", pr: 77, question: "May these six tests change?", code_pr: 42 }]);
+  assert.deepEqual(r.out.merged, [], "a merged flip is not a merged item");
+  assert.deepEqual(r.out.needs_human, [], "listed once, under blocked");
+  const flip = r.calls.find((c) => c.label === "flip F1.1").prompt;
+  assert.match(flip, /-b chore\/f1-1-blocked origin\/trunk/, "off the default branch: no unreviewed code rides along");
+  assert.match(flip, /work is in PR #42, which stays open/);
+  const fix = r.calls.find((c) => c.label === "fix F1.1 #1").prompt;
+  assert.doesNotMatch(fix, /push that flip on this branch/, "a flip on the red code branch never reaches the base (a consumer's run read 'drained' over it, 2026-12-25)");
+  assert.match(fix, /Do not edit the item's status/);
+  assert.match(fix, /is `gave-up` with what you tried, never `blocked`/, "a host or runner red is not a question for the human");
+});
+
+test("a fixer that gives up on a red leaves the PR for a person, never a flip", async () => {
+  const r = await simulate({ watch: redThenMerged(42), fix: () => ({ outcome: "gave-up", summary: "Docker VM starved three times" }) });
+  assert.ok(!r.labels.some((l) => l.startsWith("flip")));
+  assert.equal(r.out.needs_human[0].pr, 42);
+  assert.deepEqual(r.out.blocked, []);
+});
+
+test("a red blocked flip whose fixer asks again goes to a person: never a flip of a flip", async () => {
+  const r = await simulate({ implement: () => ({ outcome: "blocked", pr: null, question: "Which clinic wins?", report: "q" }), watch: redThenMerged(77), fix: () => ({ outcome: "blocked", summary: "s", question: "Again?" }) });
+  assert.equal(r.labels.filter((l) => l.startsWith("flip")).length, 1);
+  assert.equal(r.out.blocked.length, 1);
+  assert.equal(r.out.needs_human.length, 1);
+  assert.match(r.out.needs_human[0].reason, /blocked flip's PR is red/);
+});
+
+test("a flip or publish that opened a PR but returned no number is looked up by branch, and that PR is watched", async () => {
+  const flip = await simulate({ implement: () => ({ outcome: "blocked", pr: null, question: "Q?", report: "q" }), flip: () => ({ outcome: "pr-open", pr: 0, report: "pending" }), "find-pr": () => ({ pr: 77, report: "77 chore(F1.1): blocked" }) });
+  assert.deepEqual(flip.labels.slice(2, 6), ["implement F1.1", "flip F1.1", "find-pr F1.1", "watch #77"]);
+  assert.equal(flip.out.blocked[0].pr, 77);
+  assert.match(flip.calls.find((c) => c.label === "find-pr F1.1").prompt, /gh pr list --head chore\/f1-1-blocked --state open/);
+  const pub = await simulate({ publish: () => ({ outcome: "pr-open", pr: null, report: "pending" }), "find-pr": () => ({ pr: 42, report: "42" }) });
+  assert.deepEqual(pub.labels.slice(4, 7), ["publish F1.1", "find-pr F1.1", "watch #42"]);
+  assert.equal(pub.out.merged[0].pr, 42);
+  const none = await simulate({ publish: () => ({ outcome: "pr-open", pr: 0, report: "pending" }), "find-pr": () => ({ pr: null, report: "[]" }) });
+  assert.match(none.out.failed[0].why, /reviewed but not published/);
+  const dead = await simulate({ publish: () => ({ outcome: "pr-open", pr: 0, report: "pending" }), "find-pr": () => null });
+  assert.match(dead.out.stopped, /find-pr F1\.1/, "a dead lookup stops the run like any dead agent");
+});
+
+test("an answered item whose PR stayed open gets the implementer (answer, base merged in) and a review before the watcher", async () => {
+  const resume = () => ({ worktrees: [{ path: "/wt/f1-1", branch: "feat/f1-1-x", item: "F1.1" }], open_prs: [{ number: 42, branch: "feat/f1-1-x", item: "F1.1" }], watches: [], plans_unchecked: [], notes: "", fleet: "ok", base: "trunk", backlog_dir: "backlog" });
+  const answered = await simulate({ resume }, { id: "F1.1", followupOf: null, reviewDimensions: [], answeredQuestion: "May these tests change?" });
+  assert.deepEqual(answered.labels.slice(2, 6), ["implement F1.1", "review F1.1 #1", "publish F1.1", "watch #42"]);
+  const p = answered.calls.find((c) => c.label === "implement F1.1").prompt;
+  assert.match(p, /PR #42 \(branch `feat\/f1-1-x`\) was opened before the question was answered/);
+  assert.match(p, /git merge origin\/trunk/);
+  assert.match(p, /never a new branch, never a new PR/);
+  const plain = await simulate({ resume });
+  assert.deepEqual(plain.labels.slice(2, 3), ["watch #42"], "an open PR with no answered question still goes straight to the watcher");
+});
+
+test("the flip PR's merge wait starts with no fix rounds: the code PR's history is not its own", async () => {
+  let fixes = 0;
+  const r = await simulate({
+    watch: (n, opts) => { const pr = Number(opts.label.split("#")[1]); return n <= 2 ? { word: "failed", class: "red", reason: "red", pr, watch_calls: 1, failure: "f" } : { word: "merged", reason: "merged", pr, watch_calls: 1, status_done: "no", cleanup: "clean" }; },
+    fix: () => (++fixes === 1 ? { outcome: "blocked", summary: "spec", question: "Q?" } : { outcome: "pushed", summary: "reworded the question" }),
+  });
+  assert.deepEqual(r.labels.filter((l) => /^(watch|fix|flip)/.test(l)), ["watch #42", "fix F1.1 #1", "flip F1.1", "watch #77", "fix F1.1 #1", "watch #77"]);
+  assert.doesNotMatch(r.calls.filter((c) => c.label === "fix F1.1 #1")[1].prompt, /Earlier fix rounds on this PR/);
+  assert.doesNotMatch(r.calls.filter((c) => c.label === "watch #77")[0].prompt, /fix round\(s\) pushed/, "the flip's watcher is not told about the code PR's rounds");
+});
+
+test("an answered item's open PR that already carries the answer goes to the watcher after one check, with no second review", async () => {
+  const resume = () => ({ worktrees: [{ path: "/wt/f1-1", branch: "feat/f1-1-x", item: "F1.1" }], open_prs: [{ number: 42, branch: "feat/f1-1-x", item: "F1.1" }], watches: [], plans_unchecked: [], notes: "", fleet: "ok", base: "trunk", backlog_dir: "backlog" });
+  const r = await simulate({ resume, implement: () => ({ outcome: "committed", pr: null, branch: "feat/f1-1-x", worktree: "/wt/f1-1", red_green: "", report: "already in", answer_already_in: true }) }, { id: "F1.1", followupOf: null, reviewDimensions: [], answeredQuestion: "Q?" });
+  assert.deepEqual(r.labels.slice(2, 4), ["implement F1.1", "watch #42"]);
+  assert.equal(r.out.merged[0].pr, 42);
+  const dead = await simulate({ resume, implement: () => null }, { id: "F1.1", followupOf: null, reviewDimensions: [], answeredQuestion: "Q?" });
+  assert.match(dead.out.stopped, /implement F1\.1/, "a dead implementer on the answered path stops the run");
+  const again = await simulate({ resume, implement: () => ({ outcome: "blocked", pr: null, branch: "feat/f1-1-x", worktree: "/wt/f1-1", red_green: "", question: "Still?", report: "q" }) }, { id: "F1.1", followupOf: null, reviewDimensions: [], answeredQuestion: "Q?" });
+  assert.equal(again.out.blocked[0].code_pr, 42, "blocked again: the open code PR is recorded");
+  assert.match(again.calls.find((c) => c.label === "flip F1.1").prompt, /work is in PR #42/);
+});
+
+test("a blocked flip left open by an earlier run is watched as a flip: never resumed as code, never flipped again", async () => {
+  const resume = () => ({ worktrees: [], open_prs: [{ number: 42, branch: "feat/f1-1-x", item: "F1.1" }, { number: 77, branch: "chore/f1-1-blocked", item: "F1.1" }], watches: [], plans_unchecked: [], notes: "", fleet: "ok", base: "trunk", backlog_dir: "backlog" });
+  const r = await simulate({ resume });
+  assert.deepEqual(r.labels.slice(2, 3), ["watch #77"]);
+  assert.equal(r.out.blocked[0].pr, 77);
+  assert.deepEqual(r.out.merged, []);
+  const red = await simulate({ resume, watch: redThenMerged(77), fix: () => ({ outcome: "blocked", summary: "s", question: "Again?" }) });
+  assert.ok(!red.labels.some((l) => l.startsWith("flip")), "never a flip of a flip");
+  assert.equal(red.out.needs_human.length, 1);
+});
+
+test("a fixer's flip that did not land, or a dead flip stage, is reported, never a crash", async () => {
+  const notLanded = await simulate({ watch: redThenMerged(42), fix: () => ({ outcome: "blocked", summary: "s", question: "Q?" }), flip: () => ({ outcome: "failed", pr: null, report: "push refused" }) });
+  assert.equal(notLanded.out.blocked[0].pr, null);
+  assert.match(notLanded.out.blocked[0].question, /did not land: push refused/);
+  assert.equal(notLanded.out.stopped, null);
+  const dead = await simulate({ watch: redThenMerged(42), fix: () => ({ outcome: "blocked", summary: "s", question: "Q?" }), flip: () => null });
+  assert.match(dead.out.stopped, /flip F1\.1/);
+  const deadImpl = await simulate({ implement: () => ({ outcome: "blocked", pr: null, question: "Q?", report: "q" }), flip: () => null });
+  assert.match(deadImpl.out.stopped, /flip F1\.1/);
+});
+
+test("the PR lookup: a 0 it returns is no PR, a dead lookup inside a flip stops the run, and a fixer's question falls back to its summary", async () => {
+  const zero = await simulate({ publish: () => ({ outcome: "pr-open", pr: 0, report: "pending" }), "find-pr": () => ({ pr: 0, report: "?" }) });
+  assert.match(zero.out.failed[0].why, /reviewed but not published/);
+  const dead = await simulate({ implement: () => ({ outcome: "blocked", pr: null, question: "Q?", report: "q" }), flip: () => ({ outcome: "pr-open", pr: 0, report: "pending" }), "find-pr": () => null });
+  assert.match(dead.out.stopped, /find-pr F1\.1/);
+  const noQ = await simulate({ watch: redThenMerged(42), fix: () => ({ outcome: "blocked", summary: "the spec asks for both", question: null }) });
+  assert.equal(noQ.out.blocked[0].question, "the spec asks for both");
 });
