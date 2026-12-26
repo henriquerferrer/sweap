@@ -76,7 +76,12 @@ check against —
    rewrite a test the item never mentions, so each conflict blocks the run until
    the human answers (four blocks on three items in one milestone). List each as
    `<test path>: <what it asserts>` and ask whether it may change; permission is
-   the human's to give, and the answer goes in the item.
+   the human's to give, and the answer goes in the item. A list the draft itself
+   gives of tests that "pass unedited" is a claim like any other: open each test
+   and check its SETUP — the locators, stubs, fixtures and data it creates before
+   acting — against what the item replaces or now refuses. One the design breaks
+   goes in the same question (four blocks open at once in one milestone were tests
+   an item had listed as passing unedited).
 7. **Scope tiering.** Is anything marked core (P0 / `[todo]`) that is really
    cuttable (should be split to a later item), or vice versa? Over-scoped first
    items break the 10–25-turn budget.

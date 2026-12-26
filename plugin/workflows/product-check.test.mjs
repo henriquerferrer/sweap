@@ -49,7 +49,7 @@ const runCheck = async ({ args = { milestone: "F1", sha: SHA, launched_by: "audi
     merge: (p) => ({ problems: [...p.matchAll(/^([ABC]\d+) \(/gm)].map((m) => ({ title: `problem ${m[1]}`, severity: "major", class: "none", kind: "defect", members: [m[1]], who: "owner", where: "src/a.ts:1", evidence: "e" })), dropped: [] }),
     diff: () => ({ prev_entries_read: 0, problems: [], prev: [] }),
     dedupe: () => ({ duplicates: [] }),
-    write: (p) => { bundle = JSON.parse(p.slice(p.indexOf("\n\n") + 2)); return "written"; },
+    write: (p) => { bundle = JSON.parse(p.slice(p.indexOf("\n\n") + 2)); return `unpack printed:\nwritten ${p.match(/unpack (\S+) /)[1]}/report.md`; },
     cleanup: () => "cleaned",
     "salvage C": () => null,
   };
@@ -686,4 +686,45 @@ test("S6: a launch that finds another attempt of the same check running stops, a
   assert.match(out.reason, /resume that run by its id/);
   assert.deepEqual(labels, ["preflight"]);
   assert.doesNotMatch(SRC, /bash [^`]*cleanup\.sh/, "no agent-written shell file is replayed");
+});
+
+test("the write counts only when unpack printed its own success line; a failed stage says how to finish it, and the audit does not resume it", async () => {
+  const ok = await runCheck();
+  assert.equal(ok.out.written, true);
+  assert.equal(ok.out.write_failed, undefined);
+  for (const reply of ["FAILED: zsh: command not found: sweap-product-check", "written", "written /other/dir/report.md", "digest does not match"]) {
+    const bad = await runCheck({ answers: { write: () => reply } });
+    assert.equal(bad.out.written, false, `"${reply}" is not a written report`);
+    assert.match(bad.out.write_failed, /sweap-product-check unpack \/s\/app\/product-checks\/F1-aaaaaaa [0-9a-f]+/, "the exact unpack line to rerun");
+    assert.match(bad.out.write_failed, /\/reload-plugins or a fresh session/);
+    assert.ok(bad.logs.some((l) => /⚠ the report could not be written/.test(l)));
+  }
+  const retried = await runCheck({ answers: { write: () => "digest does not match; rewrote the file\nwritten /s/app/product-checks/F1-aaaaaaa/report.md" } });
+  assert.equal(retried.out.written, true, "the prompt's own digest retry, then success, is written");
+  const none = await runCheck({ answers: { preflight: () => preflight({ surface: "none", surface_reason: "a library" }), write: () => "FAILED" } });
+  assert.equal(none.out.written, false, "the no-surface path checks it too");
+  assert.match(none.out.write_failed, /sweap-product-check unpack/);
+  const slash = await runCheck({ answers: { preflight: () => preflight({ dir: "/s/app/product-checks/F1-aaaaaaa/" }), write: () => "written /s/app/product-checks/F1-aaaaaaa/report.md" } });
+  assert.equal(slash.out.written, true, "a state dir given with a trailing slash still matches unpack's line");
+  const AUDIT = readFileSync(join(HERE, "..", "commands", "milestone-audit.md"), "utf8");
+  assert.match(AUDIT, /returns `written: false` is not\s+resumed/);
+  assert.doesNotMatch(AUDIT, /`written: false`[^.]*\), is resumed once/);
+});
+
+test("a dead write stage, or a failure that quotes the success line inside prose, is not written; both name the unpack line", async () => {
+  const dead = await runCheck({ answers: { write: () => null } });
+  assert.equal(dead.out.written, false);
+  assert.match(dead.out.write_failed, /returned nothing.*sweap-product-check unpack \/s\/app\/product-checks\/F1-aaaaaaa [0-9a-f]+/s);
+  assert.match(dead.out.write_failed, /resume this run once/);
+  const quoted = await runCheck({ answers: { write: () => "FAILED: expected `written /s/app/product-checks/F1-aaaaaaa/report.md` but got nothing" } });
+  assert.equal(quoted.out.written, false);
+  const fenced = await runCheck({ answers: { write: () => "Done.\n`written /s/app/product-checks/F1-aaaaaaa/report.md`" } });
+  assert.equal(fenced.out.written, true, "the success line in backticks on its own line is written");
+});
+
+test("the write check compares normalised paths, and a failed write first says to look for a report already written", async () => {
+  const dots = await runCheck({ answers: { preflight: () => preflight({ dir: "/s/app//product-checks/./F1-aaaaaaa" }), write: () => "written /s/app/product-checks/F1-aaaaaaa/report.md" } });
+  assert.equal(dots.out.written, true);
+  const bad = await runCheck({ answers: { write: () => "FAILED" } });
+  assert.match(bad.out.write_failed, /report\.md exists and its status\.json says finished: true, it was written after all/);
 });
