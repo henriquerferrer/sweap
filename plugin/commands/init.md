@@ -14,6 +14,8 @@ Run the scaffold now:
 "${CLAUDE_PLUGIN_ROOT}"/hooks/scaffold.sh <<< "$(printf '{"cwd":"%s","source":"init-command"}' "$PWD")"
 ```
 
+If it prints that this folder is not a git repository, nothing was created: stop and tell the user that, with its `git init` step.
+
 This mechanically, idempotently:
 
 1. **Never overwrites project-owned files.** For each template file under

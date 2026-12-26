@@ -554,5 +554,16 @@ ok   "o2: the prompt reads review.focus" grep -q 'review.focus' "$RT"
 ok   "o2: the reviewer step is addressable for its transcript" grep -q 'id: reviewer' "$RT"
 ok   "o2: the transcript uploads even on failure" grep -q "if: always() && steps.token.outputs.present == 'true'" "$RT"
 
+
+# A folder that is not a git repo: a session start stays silent, /sweap:init says why nothing happened.
+NG="$WORK/nogit"; mk_fixture "$NG"; rm -rf "$NG/proj/.git"
+out="$(run_scaffold "$NG" '{"source":"startup"}')"; rc=$?
+want "ng: a session start outside a repo exits 0" 0 "$rc"
+want "ng: … and prints nothing" "" "$out"
+out="$(run_scaffold "$NG" '{"source":"init-command"}')"; rc=$?
+want "ng: /sweap:init outside a repo exits 1" 1 "$rc"
+ok   "ng: … and says it is not a git repository" grep -q 'is not a git repository, so nothing was scaffolded' <<< "$out"
+ok   "ng: … and names git init" grep -q 'git init' <<< "$out"
+ok   "ng: nothing was created" test ! -e "$NG/proj/ROADMAP.md"
 printf 'RESULT: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

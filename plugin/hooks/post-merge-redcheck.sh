@@ -62,7 +62,7 @@ banner=""
 
 check_one() {   # $1 = pr ; on a definitively-red rollup: adds to the banner
   local pr="$1" tmp ghpid watcher json red
-  printf '%s' "$pr" | grep -qE '^[0-9]+$' || return 0
+  printf '%s' "$pr" | grep -E '^[0-9]+$' >/dev/null || return 0
   tmp="$(mktemp 2>/dev/null)" || return 0
   gh pr view "$pr" --json statusCheckRollup,mergeCommit >"$tmp" 2>/dev/null &
   ghpid=$!

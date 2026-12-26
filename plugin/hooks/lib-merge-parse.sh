@@ -80,10 +80,10 @@ _mc_related_scan() {
         else if (s==2) { if ($0=="merge") { c++; s=0 } else if ($0=="gh") s=1 } }
       END { print c+0 }' 2>/dev/null)"
   fi
-  if printf '%s' "$n" | grep -qE '^[0-9]+$'; then
+  if printf '%s' "$n" | grep -E '^[0-9]+$' >/dev/null; then
     MC_RELATED_COUNT="$n"
     [ "$MC_RELATED_COUNT" -gt 0 ] && MC_MERGE_RELATED=1
-  elif printf '%s' "$1" | grep -Eq 'gh.*pr.*merge'; then
+  elif printf '%s' "$1" | grep -E 'gh.*pr.*merge' >/dev/null; then
     # The greedy counter could not run (missing tr/awk) or returned garbage. Do
     # NOT silently treat this as "not a merge" — that would fail OPEN. If the
     # command even loosely looks merge-ish, flag it related with a sentinel count
@@ -457,10 +457,10 @@ _pc_related_scan() {
         } }
       END { print c+0, k+0 }' 2>/dev/null)"
   fi
-  if printf '%s' "$n" | grep -qE '^[0-9]+ [0-9]+$'; then
+  if printf '%s' "$n" | grep -E '^[0-9]+ [0-9]+$' >/dev/null; then
     PC_RELATED_COUNT="${n% *}"
     PC_SWITCH_COUNT="${n#* }"
-  elif printf '%s' "$1" | grep -Eq 'git.*push'; then
+  elif printf '%s' "$1" | grep -E 'git.*push' >/dev/null; then
     # Greedy counter unavailable (missing tr/awk) — do NOT fail open. Sentinel
     # count can never equal PC_PUSH_COUNT, so the gate denies (recoverable).
     PC_RELATED_COUNT=999999
@@ -540,7 +540,7 @@ parse_push_command() {
   # Cheap pre-filter: if the literal word `push` is nowhere in the string the
   # precise walker cannot find one either (it only recognises the token `push`).
   # Keeps the hot path (every Bash call) to one grep + one awk.
-  if [ "$PC_RELATED_COUNT" = "0" ] && ! printf '%s' "$raw" | grep -qw 'push'; then
+  if [ "$PC_RELATED_COUNT" = "0" ] && ! printf '%s' "$raw" | grep -w 'push' >/dev/null; then
     return 0
   fi
 
@@ -583,7 +583,7 @@ parse_push_command() {
     *GIT_DIR* | *GIT_WORK_TREE* | *--git-dir* | *--work-tree*) PC_GIT_REDIRECT=1 ;;
   esac
   PC_CD_WORDS="$(printf '%s' "$raw" | tr -c 'A-Za-z0-9_' '\n' | grep -cxE 'cd|pushd|popd')"
-  printf '%s' "$PC_CD_WORDS" | grep -qE '^[0-9]+$' || PC_CD_WORDS=999999
+  printf '%s' "$PC_CD_WORDS" | grep -E '^[0-9]+$' >/dev/null || PC_CD_WORDS=999999
 
   local expect_cmd=1 tok _pc_tokn=0 _pc_in_cd=0 _pc_cd_arg=""
   _pc_reset

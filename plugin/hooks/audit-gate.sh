@@ -390,13 +390,13 @@ validate_record() { # validate_record <milestone> <file> ; 0 = valid
   # a broken emitter writes. Treating that as "no key" would open the check on the
   # one input it most needs to catch, so ask the frontmatter whether the key is
   # there at all and let an empty value fall through to the "not a count" arm.
-  if frontmatter "$rec" | grep -qE '^unscored:'; then
+  if frontmatter "$rec" | grep -E '^unscored:' >/dev/null; then
     unscored="$(fm_get "$rec" unscored)"
     # No arithmetic on a digit string of unbounded length: `[ 99999999999999999999
     # -gt 0 ]` is a shell ERROR, not a comparison, and the `elif` then falls through
     # and the record passes with the complaint on stderr where no --check caller
     # reads it. A pattern test answers "greater than zero" for any width.
-    if ! printf '%s' "$unscored" | grep -qE '^[0-9]+$'; then
+    if ! printf '%s' "$unscored" | grep -E '^[0-9]+$' >/dev/null; then
       fail "record $rec: unscored: '$unscored' is not a count — fail closed"; ok=0
     elif case "$unscored" in *[1-9]*) true ;; *) false ;; esac && [ -z "$(fm_get "$rec" unscored_accepted)" ]; then
       fail "record $rec: unscored: $unscored finding(s) were never scored by any refuter, so this panel did not run for them — resume the run in workflow_run: ($(fm_get "$rec" workflow_run)) and regenerate, or record why you are closing over it in unscored_accepted:"; ok=0
@@ -411,9 +411,9 @@ validate_record() { # validate_record <milestone> <file> ; 0 = valid
   # same discharge as `unscored:`: resume the run in `workflow_run:` and regenerate,
   # or say in `proofs_lost_accepted:` why the milestone closes over it. Same
   # additive discipline: absent key, unchanged behaviour; presence, not emptiness.
-  if frontmatter "$rec" | grep -qE '^proofs_lost:'; then
+  if frontmatter "$rec" | grep -E '^proofs_lost:' >/dev/null; then
     v="$(fm_get "$rec" proofs_lost)"
-    if ! printf '%s' "$v" | grep -qE '^[0-9]+$'; then
+    if ! printf '%s' "$v" | grep -E '^[0-9]+$' >/dev/null; then
       fail "record $rec: proofs_lost: '$v' is not a count — fail closed"; ok=0
     elif case "$v" in *[1-9]*) true ;; *) false ;; esac && [ -z "$(fm_get "$rec" proofs_lost_accepted)" ]; then
       fail "record $rec: proofs_lost: $v experiment(s) were dispatched to a prover and their verdicts never reached the record — resume the run in workflow_run: ($(fm_get "$rec" workflow_run)) and regenerate before triaging (the journal holds the verdicts), or record why you are closing over it in proofs_lost_accepted:"; ok=0
@@ -453,7 +453,7 @@ validate_record() { # validate_record <milestone> <file> ; 0 = valid
   if [ -n "$base" ] && [ -n "$head" ]; then
     for k in base head; do
       eval "v=\$$k"
-      if ! printf '%s' "$v" | grep -qE '^[0-9a-f]{40}$'; then
+      if ! printf '%s' "$v" | grep -E '^[0-9a-f]{40}$' >/dev/null; then
         fail "record $rec: range_$k must be a full 40-character commit SHA, not '$v' — a ref (HEAD, a branch, a tag) makes the range binding vacuous and means something different every time this check runs"; ok=0
       elif [ "$v" != "$(git rev-parse --verify "$v^{commit}" 2>/dev/null)" ]; then
         fail "record $rec: range_$k ($v) does not name a commit in this repo"; ok=0

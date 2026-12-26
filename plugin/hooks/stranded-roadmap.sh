@@ -72,7 +72,7 @@ wt_branches="$(git worktree list --porcelain 2>/dev/null | awk '
 
 # is_parked <branch> <comma-joined paths>: see PARKED in the header.
 is_parked() {
-  printf '%s\n' "$wt_branches" | grep -Fxq -- "$1" || return 1
+  printf '%s\n' "$wt_branches" | grep -Fx -- "$1" >/dev/null || return 1
   local p rest st items=0 closed=0
   local IFS=,
   set -f                                     # a path is data: `F?.md` must not glob
@@ -106,7 +106,7 @@ while read -r ref date; do
     refs/remotes/origin/*) name="${ref#refs/remotes/origin/}"; remote_names="$remote_names
 $name" ;;
     refs/heads/*) name="${ref#refs/heads/}"
-      printf '%s\n' "$remote_names" | grep -Fxq -- "$name" && continue ;;
+      printf '%s\n' "$remote_names" | grep -Fx -- "$name" >/dev/null && continue ;;
     *) continue ;;
   esac
   candidates="$candidates

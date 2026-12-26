@@ -16,6 +16,9 @@
 # keys; depends_on is an inline [a, b] list. This constraint is what keeps
 # this script trivial — do not grow a YAML parser here.
 set -uo pipefail
+# Never `… | grep -q` under pipefail: grep -q exits at the first match, the
+# writer then dies of SIGPIPE, and the pipeline reads as NO match (1 in ~3,000
+# on a busy machine). `grep … >/dev/null` reads all of its input.
 
 file="${1:-}"
 if [ -z "$file" ]; then
@@ -77,7 +80,7 @@ fi
 # like `blocked:` itself (see a consumer's FL.1), it is retained after the item is
 # answered, as the record of how long the answer took. All this lint owes it is
 # the format contract, so `carried: soon` can't reach the board or the gate.
-if printf '%s\n' "$fm" | grep -q '^carried:'; then
+if printf '%s\n' "$fm" | grep '^carried:' >/dev/null; then
   case "$(get carried)" in
     ""|*[!0-9]*) fail "carried: must be a non-negative integer (the count of milestone boundaries this question has survived unanswered)" ;;
   esac
@@ -88,7 +91,7 @@ fi
 # and schedules exactly as before. All this lint owes it is the closed enum, so
 # `harm: maintainability` can't buy a place at the front of the frontier.
 harm=""
-if printf '%s\n' "$fm" | grep -q '^harm:'; then
+if printf '%s\n' "$fm" | grep '^harm:' >/dev/null; then
   harm="$(get harm | sed 's/[[:space:]]*#.*$//')"
   case "$harm" in
     security|data-loss|wrong-data|outage) : ;;
@@ -100,7 +103,7 @@ fi
 # assumes. A YAML block list (or a bare scalar) reads as an empty inline value
 # and would silently skip dependency resolution, so reject anything that is not
 # `[...]` outright — the lint is where that format contract is enforced.
-if printf '%s\n' "$fm" | grep -q '^depends_on:'; then
+if printf '%s\n' "$fm" | grep '^depends_on:' >/dev/null; then
   dep_raw="$(get depends_on)"
   case "$dep_raw" in
     \[*\]) : ;;
@@ -145,11 +148,11 @@ section() { printf '%s\n' "$body" | awk -v h="^## $1" 'BEGIN{on=0} $0~h{on=1;nex
 # `-`). Deliberately NOT matching generic types (`Array<string>`,
 # `Map<string, number>`), JSX, or signatures that legitimately appear in an
 # Interfaces bullet.
-has_placeholder() { printf '%s\n' "$1" | grep -Eq '<\.\.\.>|<…>|<[a-z][a-z /-]*[[:space:]][a-z /-]*>'; }
+has_placeholder() { printf '%s\n' "$1" | grep -E '<\.\.\.>|<…>|<[a-z][a-z /-]*[[:space:]][a-z /-]*>' >/dev/null; }
 
 if [ "$status" = "attended" ]; then
   hoff="$(section "Hand-off")"
-  if printf '%s' "$hoff" | grep -q '[^[:space:]]'; then
+  if printf '%s' "$hoff" | grep '[^[:space:]]' >/dev/null; then
     has_placeholder "$hoff" && fail "unfilled placeholder (<...> or <lowercase phrase>) in the '## Hand-off' section"
   else
     fail "attended item missing/empty '## Hand-off' section (the steps /sweap:handoff walks the human through)"
@@ -159,11 +162,11 @@ fi
 if [ "$status" = "todo" ]; then
   spec="$(section "Spec")"
   acc="$(section "Acceptance")"
-  printf '%s' "$spec" | grep -q '[^[:space:]]' || fail "missing/empty '## Spec' section"
-  printf '%s' "$acc"  | grep -q '[^[:space:]]' || fail "missing/empty '## Acceptance' section"
-  if printf '%s' "$spec" | grep -q '[^[:space:]]'; then
+  printf '%s' "$spec" | grep '[^[:space:]]' >/dev/null || fail "missing/empty '## Spec' section"
+  printf '%s' "$acc"  | grep '[^[:space:]]' >/dev/null || fail "missing/empty '## Acceptance' section"
+  if printf '%s' "$spec" | grep '[^[:space:]]' >/dev/null; then
     for bullet in "Surface" "Interfaces" "Out of scope"; do
-      printf '%s\n' "$spec" | grep -q "^- \*\*$bullet" || fail "Spec missing '- **$bullet:**' bullet"
+      printf '%s\n' "$spec" | grep "^- \*\*$bullet" >/dev/null || fail "Spec missing '- **$bullet:**' bullet"
     done
   fi
   if has_placeholder "$(printf '%s\n%s\n' "$spec" "$acc")"; then
@@ -173,7 +176,7 @@ if [ "$status" = "todo" ]; then
   # not redden a landed audit record that references it.
   if [ -n "$harm" ]; then
     hsec="$(section 'Harm[[:space:]]*$')"
-    if printf '%s' "$hsec" | grep -q '[^[:space:]]'; then
+    if printf '%s' "$hsec" | grep '[^[:space:]]' >/dev/null; then
       has_placeholder "$hsec" && fail "unfilled placeholder (<...> or <lowercase phrase>) in the '## Harm' section"
     else
       fail "harm: $harm without a '## Harm' section (who is harmed, by what steps a user can take on the default branch today)"

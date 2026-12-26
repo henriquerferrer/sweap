@@ -284,7 +284,7 @@ sm_run_hook() {
   local timeout="$1" cwd="$2" script="$3" k
   set -- "PATH=$SM_GH_DIR:$SM_PINNED_PATH"
   for k in $SM_HOOK_ENV_PASS ${SWEAP_MERGE_HOOK_ENV_PASS:-}; do
-    printf '%s' "$k" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*$' || continue
+    printf '%s' "$k" | grep -E '^[A-Za-z_][A-Za-z0-9_]*$' >/dev/null || continue
     case "$k" in PATH|CDPATH|BASH_ENV|GH_HOST|GH_CONFIG_DIR|GH_REPO) continue ;; esac
     if [ -n "$(eval "printf '%s' \"\${$k:-}\"")" ]; then set -- "$@" "$k=$(eval "printf '%s' \"\$$k\"")"; fi
   done
@@ -330,8 +330,8 @@ sm_lock_read() {   # [dir] -> LK_OWNER LK_EPOCH LK_PID LK_HOST LK_HB LK_PRIMARY 
       primary=*) LK_PRIMARY="${line#primary=}" ;;
     esac
   done <"$d/info"
-  printf '%s' "$LK_EPOCH" | grep -qE '^[0-9]+$' || LK_EPOCH=0
-  printf '%s' "$LK_HB" | grep -qE '^[0-9]+$' || LK_HB=0
+  printf '%s' "$LK_EPOCH" | grep -E '^[0-9]+$' >/dev/null || LK_EPOCH=0
+  printf '%s' "$LK_HB" | grep -E '^[0-9]+$' >/dev/null || LK_HB=0
   return 0
 }
 
@@ -387,7 +387,7 @@ sm_takeover_recover() {
 }
 
 sm_pid_alive() {   # $1 pid on this host
-  printf '%s' "$1" | grep -qE '^[0-9]+$' || return 1
+  printf '%s' "$1" | grep -E '^[0-9]+$' >/dev/null || return 1
   kill -0 "$1" 2>/dev/null && return 0
   ps -p "$1" >/dev/null 2>&1
 }
@@ -403,7 +403,7 @@ sm_pid_alive() {   # $1 pid on this host
 sm_lease_claim() {
   local prev_epoch alive stale now mt mx judged_owner judged_epoch floor n nested
   prev_epoch="$(printf '%s' "$SM_STATE_JSON" | "$SM_JQ" -r '.lease.epoch // 0' 2>/dev/null)"
-  printf '%s' "$prev_epoch" | grep -qE '^[0-9]+$' || prev_epoch=0
+  printf '%s' "$prev_epoch" | grep -E '^[0-9]+$' >/dev/null || prev_epoch=0
   mx="$SM_LOCK.takeover"
   sm_takeover_recover
   if mkdir "$SM_LOCK" 2>/dev/null; then
@@ -564,7 +564,7 @@ sm_state_write() {
   [ "$LK_OWNER" = "$SM_OWNER" ] && [ "$LK_EPOCH" = "$SM_EPOCH" ] || { SM_WRITE_ERR="fenced write lost the lease to $LK_OWNER (epoch $LK_EPOCH; ours $SM_EPOCH)"; return 1; }
   cur_seq=0
   [ -f "$SM_FILE" ] && cur_seq="$("$SM_JQ" -r '.seq // 0' "$SM_FILE" 2>/dev/null)"
-  printf '%s' "$cur_seq" | grep -qE '^[0-9]+$' || cur_seq=0
+  printf '%s' "$cur_seq" | grep -E '^[0-9]+$' >/dev/null || cur_seq=0
   seq=$((cur_seq + 1))
   sm_set '.seq = ($s|tonumber) | .primary = $p | .lease = {owner:$o, epoch:($e|tonumber), heartbeat_at:($h|tonumber), primary:$p}' \
     --arg s "$seq" --arg o "$SM_OWNER" --arg e "$SM_EPOCH" --arg h "$(sm_now)" --arg p "$SM_PRIMARY" || { SM_WRITE_ERR="state update failed (jq)"; return 1; }
@@ -795,7 +795,7 @@ sm_compute_expected() {
   # not an API error to retry forever
   if sm_gh api "repos/{owner}/{repo}/contents/.github/workflows?ref=$base_sha"; then
     paths="$(printf '%s' "$BR_OUT" | "$SM_JQ" -r '(if type=="array" then . else [] end)[] | select(.type=="file") | .path' 2>/dev/null)" || paths=""
-  elif printf '%s' "$SM_GH_ERR" | grep -qE 'HTTP 404|Not Found'; then
+  elif printf '%s' "$SM_GH_ERR" | grep -E 'HTTP 404|Not Found' >/dev/null; then
     E_ERR="no .github/workflows directory on $base@${base_sha}"; return 0
   else
     return 1
@@ -836,7 +836,7 @@ sm_fetch_runs() {
   while :; do
     sm_gh api "repos/{owner}/{repo}/actions/runs?head_sha=$head&per_page=100&page=$page" || { rm -f "$pages"; return 1; }
     n="$(printf '%s' "$BR_OUT" | "$SM_JQ" -r '(.workflow_runs // []) | length' 2>/dev/null)"
-    printf '%s' "$n" | grep -qE '^[0-9]+$' || { SM_GH_ERR="unparseable runs page $page"; rm -f "$pages"; return 1; }
+    printf '%s' "$n" | grep -E '^[0-9]+$' >/dev/null || { SM_GH_ERR="unparseable runs page $page"; rm -f "$pages"; return 1; }
     [ "$page" = "1" ] && total="$(printf '%s' "$BR_OUT" | "$SM_JQ" -r '.total_count // 0' 2>/dev/null)"
     printf '%s' "$BR_OUT" | "$SM_JQ" -c '(.workflow_runs // []) | map({id, name, path, event, status, conclusion, run_attempt, created_at, run_started_at, pull_requests})' >>"$pages" 2>/dev/null \
       || { SM_GH_ERR="unparseable runs page $page"; rm -f "$pages"; return 1; }
@@ -847,7 +847,7 @@ sm_fetch_runs() {
   "$SM_JQ" -s 'add // []' "$pages" >"$SM_RUNS_FILE" 2>/dev/null || { SM_GH_ERR="runs merge failed"; rm -f "$pages"; return 1; }
   rm -f "$pages"
   got="$("$SM_JQ" 'length' "$SM_RUNS_FILE" 2>/dev/null)"
-  printf '%s' "$got" | grep -qE '^[0-9]+$' || { SM_GH_ERR="runs merge failed"; return 1; }
+  printf '%s' "$got" | grep -E '^[0-9]+$' >/dev/null || { SM_GH_ERR="runs merge failed"; return 1; }
   RUNS_TOTAL="${total:-0}"; RUNS_GOT="$got"
   return 0
 }
@@ -872,7 +872,7 @@ sm_supplement_runs() {
           | unique | map(select(. as $i | ($have | index($i)) == null)) | sort_by(tonumber) | reverse | .[:20][]' 2>/dev/null)" || return 2
   for id in $ids; do
     if ! sm_gh api "repos/{owner}/{repo}/actions/runs/$id"; then
-      printf '%s' "$SM_GH_ERR" | grep -qE 'HTTP 404|Not Found' && continue   # deleted: not a run any more
+      printf '%s' "$SM_GH_ERR" | grep -E 'HTTP 404|Not Found' >/dev/null && continue   # deleted: not a run any more
       rm -f "$SM_RUNS_FILE.sup"; return 2
     fi
     printf '%s' "$BR_OUT" | "$SM_JQ" -c --arg h "$head" --slurpfile r "$SM_RUNS_FILE" '
@@ -1098,7 +1098,7 @@ sm_reconcile() {
   head="$(printf '%s' "$BR_OUT" | "$SM_JQ" -r '.headRefOid // ""')"
   stored="$(printf '%s' "$SM_STATE_JSON" | "$SM_JQ" -r '.head // ""')"
   attempts="$(printf '%s' "$SM_STATE_JSON" | "$SM_JQ" -r '.merge_attempts // 0')"
-  printf '%s' "$attempts" | grep -qE '^[0-9]+$' || attempts=0
+  printf '%s' "$attempts" | grep -E '^[0-9]+$' >/dev/null || attempts=0
   case "$st" in
     MERGED) SM_MERGE_OUT="${SM_MERGE_OUT:-reconciled: PR #$SM_PR merged as ${mc:-?}}"; sm_transition merged "reconciled: merged as ${mc:-?}"; return 0 ;;
     OPEN)
@@ -1267,7 +1267,7 @@ sm_tick() {
     fi
     behind="$(printf '%s' "$BR_OUT" | "$SM_JQ" -r '.behind_by // ""')"
     base_sha="$(printf '%s' "$BR_OUT" | "$SM_JQ" -r '.base_commit.sha // ""')"
-    if ! printf '%s' "$behind" | grep -qE '^[0-9]+$' || [ -z "$base_sha" ]; then
+    if ! printf '%s' "$behind" | grep -E '^[0-9]+$' >/dev/null || [ -z "$base_sha" ]; then
       SM_REASON="compare returned no behind_by/base_commit"; sm_lease_renew || sm_finish failed "$SM_REASON"
       if [ "$SM_MAX_ITER" -gt 0 ] && [ "$iter" -ge "$SM_MAX_ITER" ]; then break; fi
       sm_sleep backoff || break
@@ -1280,7 +1280,7 @@ sm_tick() {
     # tip titled "... (#<this PR>)" is that commit: wait for GitHub to catch up.
     if [ "$behind" -gt 0 ] \
        && [ "$(printf '%s' "$SM_STATE_JSON" | "$SM_JQ" -r '.merge_attempts // 0')" != "0" ] \
-       && printf '%s' "$BR_OUT" | "$SM_JQ" -r '.base_commit.commit.message // "" | split("\n")[0]' | grep -qE "\(#$SM_PR\)\$"; then
+       && printf '%s' "$BR_OUT" | "$SM_JQ" -r '.base_commit.commit.message // "" | split("\n")[0]' | grep -E "\(#$SM_PR\)\$" >/dev/null; then
       SM_REASON="the merge landed on $base as $base_sha but GitHub still reports PR #$SM_PR open; re-checking"
       sm_lease_renew || sm_finish failed "$SM_REASON"
       if [ "$SM_MAX_ITER" -gt 0 ] && [ "$iter" -ge "$SM_MAX_ITER" ]; then break; fi
@@ -1320,7 +1320,7 @@ sm_tick() {
     #    is an API error and retries — never a verdict.
     if sm_gh api "repos/{owner}/{repo}/contents/.github/workflows?ref=$head"; then
       headfiles="$(printf '%s' "$BR_OUT" | "$SM_JQ" -c '(if type=="array" then . else [] end) | map(select(.type=="file") | .path)' 2>/dev/null)" || headfiles='[]'
-    elif printf '%s' "$SM_GH_ERR" | grep -qE 'HTTP 404|Not Found'; then
+    elif printf '%s' "$SM_GH_ERR" | grep -E 'HTTP 404|Not Found' >/dev/null; then
       headfiles='[]'
     else
       SM_REASON="$SM_GH_ERR"; sm_lease_renew || sm_finish failed "$SM_REASON"
@@ -1334,7 +1334,7 @@ sm_tick() {
       sm_sleep backoff || break
       continue
     fi
-    if ! printf '%s' "$RUNS_TOTAL" | grep -qE '^[0-9]+$'; then
+    if ! printf '%s' "$RUNS_TOTAL" | grep -E '^[0-9]+$' >/dev/null; then
       sm_transition undecidable "runs for $head: total_count '$RUNS_TOTAL' is not a number"
       sm_finish undecidable "$SM_REASON"
     fi
@@ -1746,8 +1746,8 @@ sm_main() {
     a="$1"; shift
     case "$a" in
       --budget) [ "$verb" != "rerun" ] && [ $# -gt 0 ] || sm_usage; budget="$1"; shift
-        printf '%s' "$budget" | grep -qE '^[0-9]+$' && [ "$budget" -ge 1 ] || sm_usage ;;
-      --budget=*) [ "$verb" != "rerun" ] || sm_usage; budget="${a#--budget=}"; printf '%s' "$budget" | grep -qE '^[0-9]+$' && [ "$budget" -ge 1 ] || sm_usage ;;
+        printf '%s' "$budget" | grep -E '^[0-9]+$' >/dev/null && [ "$budget" -ge 1 ] || sm_usage ;;
+      --budget=*) [ "$verb" != "rerun" ] || sm_usage; budget="${a#--budget=}"; printf '%s' "$budget" | grep -E '^[0-9]+$' >/dev/null && [ "$budget" -ge 1 ] || sm_usage ;;
       --reason) [ "$verb" = "rerun" ] && [ $# -gt 0 ] || sm_usage; reason="$1"; shift ;;
       --reason=*) [ "$verb" = "rerun" ] || sm_usage; reason="${a#--reason=}" ;;
       -*) sm_usage ;;   # no --repo/-R/--admin or anything else
@@ -1760,9 +1760,9 @@ sm_main() {
     [ -n "$reason" ] || { printf 'usage: sweap-merge.sh rerun <pr> --reason "<why this red is believed to be a flake>"\n' >&2; exit 2; }
   fi
   if [ "$verb" != "status" ]; then
-    printf '%s' "$pr" | grep -qE '^[0-9]+$' || sm_usage
+    printf '%s' "$pr" | grep -E '^[0-9]+$' >/dev/null || sm_usage
   elif [ -n "$pr" ]; then
-    printf '%s' "$pr" | grep -qE '^[0-9]+$' || sm_usage
+    printf '%s' "$pr" | grep -E '^[0-9]+$' >/dev/null || sm_usage
   fi
   if ! sm_resolve_tools; then
     printf 'failed %s\n' "$SM_TOOL_ERR"; exit 1

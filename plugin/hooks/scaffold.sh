@@ -17,8 +17,9 @@
 # SWEAP-MANAGED set in step 3b (.github/workflows/audit-gate.yml,
 # .github/scripts/{audit-gate,roadmap-lint,ci-lane}.sh), which is kept in
 # lockstep with the plugin and rewritten when its content drifts — announced,
-# never silent. NEVER fail the session — always exit 0, whether we scaffolded,
-# no-opped, or hit an unexpected error.
+# never silent. NEVER fail the session — exit 0 whether we scaffolded,
+# no-opped, or hit an unexpected error. The one exit 1 is /sweap:init run
+# outside a git repository: nothing was scaffolded, and it says so.
 #
 # Behavior:
 #   1. Resolve the project dir from $CLAUDE_PROJECT_DIR, falling back to the
@@ -104,8 +105,6 @@ fi
 
 # --- 2. Only scaffold a real project ---------------------------------------
 
-[ -e "$proj/.git" ] || exit 0
-
 # SessionStart `source` (startup/resume/clear/compact/fork, or `init-command`
 # from /sweap:init). Deny-list: compact|clear skip the managed-file sync
 # (step 3b); fork, init-command, empty and unknown values still sync.
@@ -114,6 +113,16 @@ if [ "$have_jq" = "1" ]; then
   src="$(printf '%s' "$input" | jq -r '.source // empty' 2>/dev/null)"
 else
   src="$(printf '%s' "$input" | grep -o '"source"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -E 's/.*:[[:space:]]*"([^"]*)"/\1/')"
+fi
+
+# A session start in a folder that is not a repo stays silent. /sweap:init there
+# used to be silent too, and read as "done" with nothing created.
+if [ ! -e "$proj/.git" ]; then
+  if [ "$src" = "init-command" ]; then
+    printf 'sweap: %s is not a git repository, so nothing was scaffolded. Run `git init` there (sweap also needs a GitHub repo for its PRs and CI), then run /sweap:init again.\n' "$proj"
+    exit 1
+  fi
+  exit 0
 fi
 sync_allowed=1
 case "$src" in compact|clear) sync_allowed=0 ;; esac
