@@ -146,11 +146,11 @@ input="$(cat)"
 # merge through; otherwise no-op. (jq is a hard repo dependency and is always
 # present — this is pure defence-in-depth so the jq-missing path is never a hole.)
 if ! command -v jq >/dev/null 2>&1; then
-  if printf '%s' "$input" | grep -Eq 'gh[[:space:]]+pr[[:space:]]+merge'; then
+  if printf '%s' "$input" | grep -E 'gh[[:space:]]+pr[[:space:]]+merge' >/dev/null; then
     IS_MERGE=1
     DECISION_EMITTED=1
     printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"merge-gate: jq is unavailable so checks cannot be verified. Denying (recoverable) — install jq and re-run the merge."}}'
-  elif printf '%s' "$input" | grep -Eq 'git[[:space:]]+push'; then
+  elif printf '%s' "$input" | grep -E 'git[[:space:]]+push' >/dev/null; then
     IS_PUSH=1
     DECISION_EMITTED=1
     printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"push-gate: jq is unavailable so the push destination cannot be resolved. Denying (recoverable) — install jq and re-issue the push."}}'
@@ -189,17 +189,17 @@ cwd="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null)"
 # launch line unguarded.
 ml_named=0
 case "$cmd" in *sweap-merge.sh*) ml_named=1 ;; esac
-if [ "$ml_named" = "0" ] && printf '%s' "$cmd" | grep -Eq '(^|[^A-Za-z0-9_-])[^[:space:]]*sweap-merge([[:space:]]|$)'; then
+if [ "$ml_named" = "0" ] && printf '%s' "$cmd" | grep -E '(^|[^A-Za-z0-9_-])[^[:space:]]*sweap-merge([[:space:]]|$)' >/dev/null; then
   ml_named=1
 fi
 case "$ml_named" in
   1)
     ml_hit=""
     for ml_v in BASH_ENV ENV SHELLOPTS BASHOPTS PATH CDPATH HOME GIT_DIR GIT_WORK_TREE GIT_CONFIG_GLOBAL LD_PRELOAD DYLD_INSERT_LIBRARIES; do
-      if printf '%s' "$cmd" | grep -Eq "(^|[^A-Za-z0-9_])${ml_v}="; then ml_hit="$ml_v"; break; fi
+      if printf '%s' "$cmd" | grep -E "(^|[^A-Za-z0-9_])${ml_v}=" >/dev/null; then ml_hit="$ml_v"; break; fi
     done
-    if [ -z "$ml_hit" ] && printf '%s' "$cmd" | grep -Eq '(^|[^A-Za-z0-9_])SWEAP_MERGE_[A-Za-z0-9_]*='; then ml_hit="SWEAP_MERGE_*"; fi
-    if [ -z "$ml_hit" ] && printf '%s' "$cmd" | grep -Eq '(^|[^A-Za-z0-9_.-])env[[:space:]]'; then ml_hit="env wrapper"; fi
+    if [ -z "$ml_hit" ] && printf '%s' "$cmd" | grep -E '(^|[^A-Za-z0-9_])SWEAP_MERGE_[A-Za-z0-9_]*=' >/dev/null; then ml_hit="SWEAP_MERGE_*"; fi
+    if [ -z "$ml_hit" ] && printf '%s' "$cmd" | grep -E '(^|[^A-Za-z0-9_.-])env[[:space:]]' >/dev/null; then ml_hit="env wrapper"; fi
     if [ -n "$ml_hit" ]; then
       emit_deny "merge-driver: refusing to launch the sweap-merge driver with an environment override ($ml_hit). Run it plainly: sweap-merge watch <n>"
       exit 0
@@ -223,7 +223,7 @@ esac
 # runs THIS gate only for its synthetic `gh pr merge` payload (sm_run_gate).
 # `sweap-merge rerun …` itself does not contain the denied words. Nothing to
 # allow-list; the belt-B token match above stays untouched.
-if printf '%s' "$cmd" | grep -Eq '(^|[^A-Za-z0-9_./-])gh[[:space:]]+run[[:space:]]+rerun([[:space:]]|$)'; then
+if printf '%s' "$cmd" | grep -E '(^|[^A-Za-z0-9_./-])gh[[:space:]]+run[[:space:]]+rerun([[:space:]]|$)' >/dev/null; then
   emit_deny "rerun-redirect: a bare 'gh run rerun' is not the recorded path. Use: sweap-merge rerun <pr> --reason \"<why this red is believed to be a flake>\" — it issues the same 'gh run rerun --failed <id>' but only for a completed failure, refuses when the same workflow is red on the base's tip, allows one rerun per head AND workflow (a second red of the same workflow on the same head is a finding, not a flake), records who/what/why in the PR's state file, and files a flaky: discovered note if the rerun turns green. The driver never reruns on its own; this verb is how a human does it on record."
   exit 0
 fi
@@ -233,10 +233,10 @@ fi
 # undefined `parse_merge_command` — that would abort under `set -u` before we mark
 # IS_MERGE and fail OPEN. Fail CLOSED on anything merge-ish instead.
 if ! declare -F parse_merge_command >/dev/null 2>&1 || ! declare -F parse_push_command >/dev/null 2>&1; then
-  if printf '%s' "$cmd" | grep -Eq 'gh.*pr.*merge'; then
+  if printf '%s' "$cmd" | grep -E 'gh.*pr.*merge' >/dev/null; then
     IS_MERGE=1
     emit_deny "merge-gate: the gate's parser could not load, so this merge cannot be verified. Denying (recoverable) — retry once the environment is healthy."
-  elif printf '%s' "$cmd" | grep -Eq 'git.*push'; then
+  elif printf '%s' "$cmd" | grep -E 'git.*push' >/dev/null; then
     IS_PUSH=1
     emit_deny "push-gate: the gate's parser could not load, so this push's destination cannot be resolved. Denying (recoverable) — retry once the environment is healthy."
   fi
@@ -574,7 +574,7 @@ verify_pr() {
     return 1
   fi
   count="$(printf '%s' "$json" | jq '(.statusCheckRollup // []) | length' 2>/dev/null)"
-  if ! printf '%s' "$count" | grep -qE '^[0-9]+$'; then
+  if ! printf '%s' "$count" | grep -E '^[0-9]+$' >/dev/null; then
     emit_deny "merge-gate: could not read PR #$pr's check rollup. Denying (recoverable) — re-run the merge."
     return 1
   fi
@@ -700,7 +700,7 @@ verify_pr() {
   # Same bounded watchdog as the view call; compare gets the remaining budget.
   bounded_run "$remaining" gh api "repos/{owner}/{repo}/compare/${base}...${head}" --jq .behind_by
   behind="$BR_OUT"
-  if [ "$BR_RC" != "0" ] || ! printf '%s' "$behind" | grep -qE '^[0-9]+$'; then
+  if [ "$BR_RC" != "0" ] || ! printf '%s' "$behind" | grep -E '^[0-9]+$' >/dev/null; then
     emit_deny "merge-gate: could not determine PR #$pr's freshness against base '$base' (the compare API errored, timed out, or returned a non-numeric result). The gate fails CLOSED — re-run the merge once gh recovers."
     return 1
   fi
@@ -719,7 +719,7 @@ verify_pr() {
   # harness treats a killed hook as non-blocking, i.e. fail OPEN).
   local fcount
   fcount="$(printf '%s' "$json" | jq -r '(.files // []) | length' 2>/dev/null)"
-  if ! printf '%s' "$fcount" | grep -qE '^[0-9]+$'; then
+  if ! printf '%s' "$fcount" | grep -E '^[0-9]+$' >/dev/null; then
     emit_deny "merge-gate: could not read PR #$pr's changed-file list for the audit gate. Denying (recoverable) — re-run the merge."
     return 1
   fi

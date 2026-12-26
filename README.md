@@ -99,7 +99,6 @@ PATH, so a session (and you, in a session's terminal) can run these by name:
 | `sweap-playbook` / `sweap-playbook --run-core` | The playbook's path — the project's vendored `docs/agentic-loop-playbook.md` when it has one, else the installed plugin's — or its Run core (the top of the file down to `run-core:end`); what run agents read instead of searching the disk for it |
 | `sweap-frontier` | The runnable `todo` items in drain order, as JSON (what `/sweap:run` picks from, recomputed before every item) |
 | `sweap-fleet` | Can the self-hosted runner fleet run this repo's CI (`ok` / `fleet-down` / `unknown`, with the missing label sets and runner versions retiring within a week), as JSON. Exit 1 on `fleet-down` |
-| `sweap-usage-tap install` / `sweap-usage-tap report` | Records the subscription meter (5-hour and 7-day `used_percentage`, timestamped) from the status line; `install` prints the `statusLine` setting to paste, `report` prints the readings |
 
 Add **`Bash(sweap-merge:*)`** to your project's `.claude/settings.json`
 `permissions.allow` (and the other three if they should run unprompted).

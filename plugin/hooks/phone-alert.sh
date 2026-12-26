@@ -14,7 +14,7 @@
 set -uo pipefail
 
 url="$(head -n 1 "${HOME:-}/.config/sweap/phone" 2>/dev/null | tr -d '[:space:]')"
-printf '%s' "$url" | grep -qE '^https?://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9_-]+$' || exit 1
+printf '%s' "$url" | grep -E '^https?://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9_-]+$' >/dev/null || exit 1
 
 # send <title> <body> <priority>. The address goes in on stdin: an argument would
 # show the name to every process on the machine.
