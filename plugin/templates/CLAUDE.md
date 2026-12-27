@@ -10,9 +10,9 @@ read a section when its situation arrives. Specs live in
 
 ## sweap config (read by pipeline commands — override only what differs)
 ```
-verify.typecheck: <your typecheck cmd>     # e.g. pnpm check-types / tsc --noEmit / cargo check
-verify.lint:      <your lint cmd>
-verify.e2e:       <your e2e cmd>           # what CI runs as the authoritative merge gate: the FULL suite (unit+integration+e2e). Locally, run only the part your change touches.
+verify.typecheck: just typecheck           # the justfile recipe holds the stack's command (e.g. tsc --noEmit / mypy . / cargo check)
+verify.lint:      just lint
+verify.e2e:       just ci-local            # what CI runs as the authoritative merge gate: the FULL suite (unit+integration+e2e). Locally, run only the part your change touches.
 backlog.file:     ROADMAP.md
 backlog.dir:      roadmap/                  # one file per item — see playbook "Backlog format"
 backlog.prefix:   F                        # one or more comma-separated prefixes, e.g. `F` or `F, DS`
@@ -24,6 +24,7 @@ audit.baseline:   []
 review.dimensions: security, ui, migration
 review.focus:     # project-specific things the PR reviewer must check, in this project's own vocabulary (helper names, invariants, entry points). Read by .github/workflows/claude-review.yml, which is sweap-managed — this line is where project content goes instead of into the workflow.
 # ui.contract:    docs/ui/surface-contract.md  # uncomment for UI-heavy projects — see ui-design skill §2
+# setup.waive:    review-secret — <why>     # `sweap-setup check` prints a waived fact as WAIVED with the reason, on every run
 notify:           push
 turns.default:    160
 ```
@@ -53,7 +54,6 @@ turns.default:    160
   open-hand-offs (`status: attended`) summary.
 <!-- sweap:end -->
 
-<!-- agentic-ci: ci-section -->
 ## CI
 
 CI uses GitHub Actions. Every job runs as `just <recipe>` — both locally and in
@@ -90,10 +90,11 @@ gh api repos/OWNER/REPO/actions/runs/<run-id>/jobs
 ```
 
 The block is emitted by `.github/scripts/ci-status.sh <job> <status>` (per-job)
-and aggregated by `.github/scripts/ci-summary.sh` (run-level). These two
-scripts are stack-specific enough (they parse your lint/test tool's report
-format) that the scaffold does not ship them — write them once for this
-project (or generate them via the `agentic-ci` skill) to emit the shape above.
+and aggregated by `.github/scripts/ci-summary.sh` (run-level). Both are
+project-owned: `/sweap:init` creates them whenever they are absent and never
+overwrites them. They
+are stack-independent: `annotations` ships empty, and a project whose lint or
+test tool writes a machine-readable report can fill it in.
 
 ### Available `just` recipes
 
@@ -109,4 +110,3 @@ project (or generate them via the `agentic-ci` skill) to emit the shape above.
   every gate reports its own result in the same pass.
 - Third-party actions are pinned to 40-char SHAs; keep them updated on a
   schedule (e.g. Renovate/Dependabot).
-<!-- /agentic-ci -->

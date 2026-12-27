@@ -1,5 +1,4 @@
-# Scaffolded by sweap's /sweap:init (copy-generalized from the
-# agentic-ci convention). Single source of truth for "how to run X" — both
+# Scaffolded by sweap's /sweap:init. Single source of truth for "how to run X" — both
 # locally and in CI. Recipe NAMES are the contract the pipeline (CLAUDE.md's
 # sweap config, .github/workflows/*.yml) depends on — keep them stable. Recipe
 # BODIES below are stack-specific stubs: replace every `# <fill in for your
@@ -76,8 +75,8 @@ merge-status PR="":
 
 # Internal — invoked by ci.yml. Emits the agent-parseable JSON status block
 # documented in CLAUDE.md's CI section. `.github/scripts/ci-status.sh` and
-# `ci-summary.sh` are not shipped by the scaffold (they're stack-specific) —
-# write them once for this project, or generate them via the `agentic-ci` skill.
+# `ci-summary.sh` are this project's files: /sweap:init creates them whenever
+# they are absent and never overwrites them.
 _ci-status JOB STATUS:
     bash .github/scripts/ci-status.sh {{ JOB }} {{ STATUS }}
 

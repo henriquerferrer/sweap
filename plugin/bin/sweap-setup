@@ -1,0 +1,30 @@
+#!/bin/sh
+# sweap-setup — bare-name entry point for tools/sweap-setup.mjs: the setup steps
+# that are code, not a checklist. `sweap-setup check [--offline]` states every
+# setup fact (PASS/FAIL/WARN/UNKNOWN/WAIVED/N/A, each FAIL tagged [agent] or
+# [owner]); `sweap-setup github` makes audit-gate a required check where GitHub
+# allows it. /sweap:init runs both. Same resolution mechanism as bin/sweap-merge
+# (read its header): the plugin root is recovered from this script's own real
+# path because ${CLAUDE_PLUGIN_ROOT} is unset in a model-issued Bash call.
+#
+#   sweap-setup check [--offline]
+#   sweap-setup github
+set -u
+
+self=$0
+case $self in
+  */*) ;;
+  *) self=$(command -v -- "$self") || exit 127 ;;
+esac
+n=0
+while [ -L "$self" ] && [ "$n" -lt 40 ]; do
+  link=$(readlink "$self") || break
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+  n=$((n + 1))
+done
+root=$(CDPATH='' cd -P -- "$(dirname "$self")/.." && pwd -P) || exit 1
+
+exec node "$root/tools/sweap-setup.mjs" "$@"

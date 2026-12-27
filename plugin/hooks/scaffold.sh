@@ -17,9 +17,9 @@
 # SWEAP-MANAGED set in step 3b (.github/workflows/audit-gate.yml,
 # .github/scripts/{audit-gate,roadmap-lint,ci-lane}.sh), which is kept in
 # lockstep with the plugin and rewritten when its content drifts — announced,
-# never silent. NEVER fail the session — exit 0 whether we scaffolded,
-# no-opped, or hit an unexpected error. The one exit 1 is /sweap:init run
-# outside a git repository: nothing was scaffolded, and it says so.
+# never silent. NEVER fail the session — a SessionStart exits 0 whether we
+# scaffolded, no-opped, or hit an unexpected error. Only /sweap:init exits 1:
+# outside a git repository, and on a real failure (see "LOUD mode" below).
 #
 # Behavior:
 #   1. Resolve the project dir from $CLAUDE_PROJECT_DIR, falling back to the
@@ -63,10 +63,13 @@
 #      changes nothing. Skipped on compact/clear like the managed sync in 3c.
 #      Always announced when it wrote or was blocked, never when there was
 #      nothing to do — a write here is a tracked file the human must commit.
+#   3e. The same settings pass also allowlists sweap's bin/ commands in
+#      `permissions.allow` (see the block for the rules: explicit list, merge
+#      only, deny/ask rules win).
 #   4. Fast-guard: if CLAUDE.md exists and already has a `## sweap config`
 #      block, this project is already scaffolded — exit 0 immediately, no
 #      output, nothing else touched (the gitignore self-heal in step 3 has
-#      already run).
+#      already run). SessionStart only: /sweap:init goes on to step 5.
 #   5. Otherwise copy every file under templates/ to the same relative path,
 #      skipping any destination that already exists (track what's created),
 #      then re-run the step-3b managed sync so the vendored scripts land in the
@@ -80,15 +83,393 @@
 #   6. Emit a SessionStart `additionalContext` JSON message (falls back to
 #      plain stdout if jq is unavailable) summarizing what happened and the
 #      human fill-in TODOs.
+#   7. /sweap:init instead prints one plain line per step (see below).
+#
+# /sweap:init (`source: init-command`) is the LOUD mode. It never takes the
+# fast-guard exit: it always runs the copy-if-absent template pass (so a
+# deleted .github/ or justfile comes back, and nothing existing is touched),
+# then prints ONE plain-text line per step on every path, "in sync" included,
+# and exits 1 only on a real failure (a copy or sync that failed, a settings
+# file it could not write). A refusal the owner can cause on purpose (a
+# symlinked or CRLF settings file, invalid JSON) is a WARN line, not a failure.
+# Why: a re-run that could do nothing printed nothing and exited 0, and that
+# silence was reported as "no drift" when no drift check had run.
+#
+# The plugin root comes from THIS SCRIPT'S OWN REAL PATH, the way the bin/
+# wrappers find theirs. ${CLAUDE_PLUGIN_ROOT} is unset in a model-issued Bash
+# call, and a caller who "repairs" that by setting it to a wrong or GC'd
+# version path used to get the same silent no-op. The variable is only a
+# cross-check now: init mode warns when it names a different root.
+#
+# Helper modes for `sweap-setup check`, so the stamp, the managed list and the
+# allowlist have exactly one implementation (they print and exit, touching
+# nothing): --print-allowlist, --managed-list <project-dir>,
+# --stamp <plugin-source> <dest-rel>.
 
 set -uo pipefail
+
+# --- 0. Plugin root, from this script's own path ------------------------------
+scaffold_self="${BASH_SOURCE[0]}"
+scaffold_n=0
+while [ -L "$scaffold_self" ] && [ "$scaffold_n" -lt 40 ]; do  # bash 3.2 / macOS: no readlink -f
+  scaffold_link="$(readlink "$scaffold_self")" || break
+  case "$scaffold_link" in
+    /*) scaffold_self="$scaffold_link" ;;
+    *)  scaffold_self="$(dirname "$scaffold_self")/$scaffold_link" ;;
+  esac
+  scaffold_n=$((scaffold_n + 1))
+done
+plugin_root="$(CDPATH='' cd -P -- "$(dirname -- "$scaffold_self")/.." 2>/dev/null && pwd -P)" || plugin_root=""
+tmpl="${plugin_root%/}/templates"
+env_root_mismatch=""
+if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && [ -n "$plugin_root" ]; then
+  env_root_real="$(CDPATH='' cd -P -- "$CLAUDE_PLUGIN_ROOT" 2>/dev/null && pwd -P)" || env_root_real="$CLAUDE_PLUGIN_ROOT"
+  [ "$env_root_real" = "$plugin_root" ] || env_root_mismatch="$CLAUDE_PLUGIN_ROOT"
+fi
+
+# The sweap commands the settings pass allowlists, as `Bash(<name>:*)`. An
+# EXPLICIT list, never a scan of bin/: a new binary must be a reviewed decision
+# to auto-approve it, not a side effect of a release. scaffold.test.sh asserts
+# this list equals the executables in bin/, so adding one without deciding fails
+# the suite.
+sweap_allow_cmds="sweap-film sweap-fleet sweap-frontier sweap-merge sweap-note sweap-playbook sweap-product-check sweap-roadmap-lint sweap-setup sweap-stranded"
+
+hash_of() { # 12-hex prefix of sha256 of $1; "unknown" if no sha tool
+  local h=""
+  if command -v sha256sum >/dev/null 2>&1; then h="$(sha256sum "$1" 2>/dev/null | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then h="$(shasum -a 256 "$1" 2>/dev/null | awk '{print $1}')"; fi
+  if [ -n "$h" ]; then printf '%s' "$h" | cut -c1-12; else printf 'unknown'; fi
+}
+
+# stamp_managed <src> <dest-rel> <out-file>: writes the stamped copy of a
+# sweap-managed file to <out-file> and sets stamp_mode (644, or 755 for a
+# script). Non-zero if nothing could be written.
+stamp_managed() {
+  local src="$1" rel="$2" out="$3" first="" stamp stamp_body
+  stamp_mode=644
+  : > "$out" 2>/dev/null || return 1
+  # Hash of the SOURCE (plugin copy) only — never of tmp or dest.
+  # No plugin version in the stamp: a version-only change rewrote every vendored
+  # file on every release, and a .github/ diff needs a human merge (CI-touch
+  # deny) — consumer PRs 403 and 410 were stamp-only. The source hash alone moves
+  # exactly when the content does.
+  stamp_body="Code generated by sweap (source sha256:$(hash_of "$src")). DO NOT EDIT."
+  stamp="# $stamp_body"
+  IFS= read -r first < "$src" || true
+  case "$rel" in
+    *.md)   # Markdown: a `# ...` banner would RENDER as a stray H1 above the
+            # document's own title, so the stamp goes in an HTML comment. Same
+            # three lines, same cmp semantics, invisible when rendered.
+      { printf '<!-- %s -->\n' "$stamp_body"
+        printf '%s\n' '<!-- VENDORED BY SWEAP: kept in lockstep with the plugin copy on every session -->'
+        printf '%s\n' '<!-- start (except /compact and /clear); local edits are overwritten. -->'
+        cat "$src"
+      } > "$out" 2>/dev/null ;;
+  esac
+  [ -s "$out" ] || case "$first" in
+    '#!'*)  # banner AFTER the shebang so the script stays directly executable
+      stamp_mode=755
+      { printf '%s\n' "$first"
+        printf '%s\n' "$stamp"
+        printf '# VENDORED BY SWEAP: kept in lockstep with the plugin copy on every session\n'
+        printf '# start (except /compact and /clear); local edits are overwritten.\n'
+        tail -n +2 "$src"
+      } > "$out" 2>/dev/null ;;
+    *)      # YAML etc.: comments before `name:` are valid — banner at line 1
+      { printf '%s\n' "$stamp"
+        printf '# VENDORED BY SWEAP: kept in lockstep with the plugin copy on every session\n'
+        printf '# start (except /compact and /clear); local edits are overwritten.\n'
+        cat "$src"
+      } > "$out" 2>/dev/null ;;
+  esac
+  [ -s "$out" ]
+}
+
+# managed_pairs: "<plugin source>\t<dest rel>" for every SWEAP-MANAGED file
+# this project gets (see 3b for why each one is managed). Reads $proj.
+managed_pairs() {
+  local s r
+  # The reviewer, MANAGED SINCE 0.20.0. It was copy-if-absent for six months,
+  # which meant a fix reached only repos that did not yet run a reviewer:
+  # two consumers both carried hand-edited variants, both drifted, and when
+  # both hit the same no-verdict defect (2026-09-02) there was nowhere to fix
+  # it once. Project-specific content that used to be hand-edited into the
+  # prompt now has seams — the RUNNER_LABELS and CLAUDE_REVIEWER_LOGIN repo
+  # variables, and a `review.focus` line in CLAUDE.md's `## sweap config`.
+  # Unconditional, like audit-gate.yml and unlike the playbook below: without
+  # the CLAUDE_CODE_OAUTH_TOKEN secret every step self-skips and the job is a
+  # green no-op, so installing it into a repo that does not want a reviewer
+  # costs that repo nothing.
+  # ci-lane.sh is the roadmap-only lane classifier: ci.yml's `changes` job runs
+  # this vendored copy, pre-merge-gate.sh runs the plugin's — one script, so the
+  # lane CI took and the lane the gate accepts are the same rule.
+  for s in \
+    "$tmpl/.github/workflows/audit-gate.yml	.github/workflows/audit-gate.yml" \
+    "$tmpl/.github/workflows/claude-review.yml	.github/workflows/claude-review.yml" \
+    "${plugin_root%/}/hooks/audit-gate.sh	.github/scripts/audit-gate.sh" \
+    "${plugin_root%/}/hooks/roadmap-lint.sh	.github/scripts/roadmap-lint.sh" \
+    "${plugin_root%/}/hooks/ci-lane.sh	.github/scripts/ci-lane.sh"; do
+    r="${s#*	}"; [ -f "${s%%	*}" ] && printf '%s\t%s\n' "${s%%	*}" "$r"
+  done
+  # The playbook, ADOPT-IF-PRESENT: only a repo that already vendors a copy
+  # gets it kept in lockstep. sweap does not itself prescribe vendoring (the
+  # CLAUDE.md and claude-review templates name "the playbook" with no path),
+  # so imposing a 1,500-line doc on every consumer would be a scope change
+  # this sync has no mandate for. But a repo that DOES vendor one — because
+  # its review workflow reads it, the same "CI needs no cross-repo access"
+  # reason the files above are vendored — must not be left maintaining
+  # it by hand: a consumer ran a 200-turn milestone on a copy 691 lines behind,
+  # and the drift changed agent behaviour (it hand-rolled the merge mechanics
+  # sweap-merge.sh implements, and ran coordinator mode after parallel: 1
+  # became the measured default).
+  if [ -f "$proj/docs/agentic-loop-playbook.md" ] && [ -f "${plugin_root%/}/playbook/agentic-loop-playbook.md" ]; then
+    printf '%s\t%s\n' "${plugin_root%/}/playbook/agentic-loop-playbook.md" "docs/agentic-loop-playbook.md"
+  fi
+  return 0
+}
+
+have_jq=0
+command -v jq >/dev/null 2>&1 && have_jq=1
+
+# The whole settings pass, as one function: the SessionStart/init run calls it
+# to heal, and `--settings-state` (for `sweap-setup check`) calls it with
+# settings_dry=1, so check reports exactly the scaffold's own classification
+# instead of a second copy of the refusal rules.
+settings_dry=0
+settings_pass() {
+settings_key='CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP'
+settings_action="unchanged"      # unchanged|created|added|skipped-source|failed|blocked-*
+settings_detail=""
+settings_added_env=0             # the write added the env key
+settings_added_allow=""          # the write added these names (comma-separated)
+settings_optout=""               # names left alone because a deny/ask rule names them
+settings_missing=""
+settings_dirbad=0
+sf="$proj/.claude/settings.json"
+sd="$proj/.claude"
+settings_cr=$'\r'
+
+settings_stat_mode() { # octal mode of $1, or non-zero if neither stat dialect answers
+  local m
+  m="$(stat -c '%a' "$1" 2>/dev/null)"
+  case "$m" in [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) printf '%s' "$m"; return 0 ;; esac
+  m="$(stat -f '%Lp' "$1" 2>/dev/null)"
+  case "$m" in [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) printf '%s' "$m"; return 0 ;; esac
+  return 1
+}
+settings_sig() { # "<size> <mtime> <hash>" — the did-it-move-under-us fingerprint.
+  # mtime alone has 1-second granularity, so the content hash is what actually
+  # catches a same-second, same-size edit.
+  local s
+  s="$(stat -c '%s %Y' "$1" 2>/dev/null)"
+  case "$s" in [0-9]*\ [0-9]*) : ;; *) s="$(stat -f '%z %m' "$1" 2>/dev/null)" ;; esac
+  printf '%s %s' "${s:-nostat}" "$(hash_of "$1")"
+}
+# The deny/ask rules of .claude/settings.local.json count as opt-outs too (read
+# only; that file is never written). Unreadable or odd-shaped: none.
+# Its allow rules count as PRESENT, so a personal rule kept there is never
+# copied into the shared, committed settings.json (check counts it the same way).
+settings_local_no='[]'
+settings_local_allow='[]'
+settings_names='[]'
+if [ "$have_jq" = "1" ]; then
+  settings_names="$(printf '%s\n' $sweap_allow_cmds | jq -R . | jq -sc .)"
+  if [ -f "$sd/settings.local.json" ]; then
+    settings_local_no="$(jq -c '[((.permissions.deny // []) + (.permissions.ask // []))[] | select(type == "string")]' "$sd/settings.local.json" 2>/dev/null)" || settings_local_no='[]'
+    [ -n "$settings_local_no" ] || settings_local_no='[]'
+    settings_local_allow="$(jq -c '[(.permissions.allow // [])[] | select(type == "string")]' "$sd/settings.local.json" 2>/dev/null)" || settings_local_allow='[]'
+    [ -n "$settings_local_allow" ] || settings_local_allow='[]'
+  fi
+fi
+# jq: the names not opted out, as Bash(<n>:*) rules, from a list of opt-outs.
+settings_optout_jq='def optout($no; $n): $no | any(type == "string" and test("^Bash\\(" + $n + "([: *)]|$)"));'
+
+if [ "$sync_allowed" != "1" ]; then
+  # /compact or /clear: a mid-run working-tree write is unwanted (see 3c).
+  settings_action="skipped-source"
+elif [ -L "$sf" ]; then
+  settings_action="blocked-symlink"
+elif [ -e "$sf" ] && [ ! -f "$sf" ]; then
+  settings_action="blocked-not-regular"
+elif [ -f "$sf" ] && { [ ! -r "$sf" ] || ! head -c 1 "$sf" >/dev/null 2>&1; }; then
+  settings_action="blocked-unreadable"
+elif [ -f "$sf" ] && [ ! -w "$sf" ]; then
+  settings_action="blocked-readonly"
+elif [ "$have_jq" != "1" ]; then
+  # No jq: refuse to guess in BOTH directions. A regex "edit" corrupts configs,
+  # and a substring grep for the key would call a file healed because the name
+  # appears inside some unrelated string. So: verified nothing, changed nothing.
+  settings_action="blocked-no-jq"
+elif [ -f "$sf" ] && grep -q "$settings_cr" "$sf" 2>/dev/null; then
+  settings_action="blocked-crlf"
+else
+  if [ "$settings_dry" = "1" ]; then
+    # Dry run (--settings-state): decide as the real pass would, write nothing.
+    if [ -d "$sd" ]; then [ -w "$sd" ] || settings_dirbad=1; else [ -w "$proj" ] || settings_dirbad=1; fi
+  else
+    mkdir -p "$sd" 2>/dev/null
+    { [ -d "$sd" ] && [ -w "$sd" ]; } || settings_dirbad=1
+  fi
+  if [ "$settings_dirbad" = "1" ]; then
+    settings_action="blocked-dir-unwritable"
+  elif [ ! -e "$sf" ]; then
+    # --- create -------------------------------------------------------------
+    settings_add="$(jq -nc --argjson names "$settings_names" --argjson no "$settings_local_no" --argjson la "$settings_local_allow" "$settings_optout_jq"'
+      [$names[] | select((optout($no; .) | not) and ((. as $n | $la | index("Bash(" + $n + ":*)")) == null) and ((. as $n | $la | index("Bash(" + $n + " *)")) == null)) | "Bash(" + . + ":*)"]' 2>/dev/null)" || settings_add=""
+    settings_optout="$(jq -nr --argjson names "$settings_names" --argjson no "$settings_local_no" "$settings_optout_jq"'
+      [$names[] | select(optout($no; .))] | join(",")' 2>/dev/null)"
+    settings_missing="$(printf '%s' "$settings_add" | jq -r 'map(sub("^Bash\\("; "") | sub(":\\*\\)$"; "")) | join(",")' 2>/dev/null)"
+    if [ "$settings_dry" = "1" ]; then settings_action="would-create"; return 0; fi
+    settings_tmp="$(mktemp "$sd/.settings.json.sweap.XXXXXX" 2>/dev/null)" || settings_tmp=""
+    if [ -z "$settings_tmp" ] || [ -z "$settings_add" ]; then
+      settings_action="failed"
+    elif jq -n --arg k "$settings_key" --argjson add "$settings_add" '{env: {($k): "1"}} + (if ($add | length) > 0 then {permissions: {allow: $add}} else {} end)' > "$settings_tmp" 2>/dev/null &&
+         [ -s "$settings_tmp" ] &&
+         jq -e --arg k "$settings_key" --argjson add "$settings_add" '.env[$k] == "1" and (($add - (.permissions.allow // [])) | length) == 0' "$settings_tmp" >/dev/null 2>&1; then
+      if [ -e "$sf" ] || [ -L "$sf" ]; then
+        settings_action="blocked-changed"          # someone created it while we worked
+      elif mv "$settings_tmp" "$sf" 2>/dev/null; then
+        chmod 644 "$sf" 2>/dev/null                # OUR file: mktemp is 0600, and a
+        settings_action="created"                  # settings file nobody can read is a new bug
+        settings_added_env=1
+        settings_added_allow="$settings_missing"
+      else
+        settings_action="failed"
+      fi
+    else
+      settings_action="failed"
+    fi
+    [ -n "$settings_tmp" ] && rm -f "$settings_tmp"
+  else
+    # --- classify first, mutate second --------------------------------------
+    # jq failing to parse leaves $settings_state empty -> blocked-not-json. The
+    # explicit has("env") / has("permissions") tests come BEFORE any `// {}`,
+    # because `//` would quietly turn a null into an object and hide the shape
+    # problem. Output: <state>|<detail>|<env present|absent>|<missing,…>|<opted-out,…>
+    # ("|" because a tab is IFS whitespace, and runs of it collapse empty fields.)
+    settings_state="$(jq -r --arg k "$settings_key" --argjson names "$settings_names" --argjson localno "$settings_local_no" --argjson localallow "$settings_local_allow" "$settings_optout_jq"'
+        if type != "object" then "not-object|" + (type)
+        elif (has("env") and ((.env | type) != "object")) then "env-not-object|" + (.env | type)
+        elif (has("permissions") and ((.permissions | type) != "object")) then "perm-not-object|" + (.permissions | type)
+        elif ([(.permissions // {}) | .allow, .deny, .ask] | map(select(. != null and type != "array")) | length) > 0 then "perm-list-not-array|"
+        else
+          ((((.permissions.deny // []) + (.permissions.ask // []) + $localno)) | map(select(type == "string"))) as $no
+          | (((.permissions.allow // []) + $localallow) | map(select(type == "string"))) as $al
+          | [$names[] | select(optout($no; .))] as $out
+          | [$names[] | select(. as $n | (optout($no; $n) | not)
+                                and ($al | index("Bash(" + $n + ":*)") | not)
+                                and ($al | index("Bash(" + $n + " *)") | not))] as $miss
+          | "ok||" + (if ((.env // {}) | has($k)) then "present" else "absent" end) + "|" + ($miss | join(",")) + "|" + ($out | join(","))
+        end' "$sf" 2>/dev/null)"
+    IFS='|' read -r settings_kind settings_detail settings_env settings_missing settings_optout <<< "$settings_state"
+    case "$settings_kind" in
+      not-object)          settings_action="blocked-shape" ;;
+      env-not-object)      settings_action="blocked-env-shape" ;;
+      perm-not-object)     settings_action="blocked-perm-shape" ;;
+      perm-list-not-array) settings_action="blocked-perm-list" ;;
+      ok) if [ "$settings_env" = "present" ] && [ -z "$settings_missing" ]; then
+            settings_action="unchanged"   # any env value at all, "0" included: not ours to change
+          else
+            settings_action="write"
+          fi ;;
+      *) settings_action="blocked-not-json" ;;
+    esac
+    if [ "$settings_action" = "write" ] && [ "$settings_dry" = "1" ]; then
+      settings_action="would-write"
+    elif [ "$settings_action" = "write" ]; then
+        settings_addenv=0; [ "$settings_env" = "absent" ] && settings_addenv=1
+        settings_add="$(jq -nc --arg csv "$settings_missing" '$csv | split(",") | map(select(length > 0) | "Bash(" + . + ":*)")' 2>/dev/null)" || settings_add=""
+        # Match the file's own formatting, or the "one added key" diff is a
+        # whole-file rewrite nobody can review.
+        settings_indent="$(awk '/^\t/ { print "tab"; exit } /^ / { match($0, / +/); print RLENGTH; exit }' "$sf" 2>/dev/null)"
+        case "$settings_indent" in
+          tab)   settings_fmt=(--tab) ;;
+          [1-7]) settings_fmt=(--indent "$settings_indent") ;;
+          "")    # no indented line at all: a one-line file stays one line
+            if [ "$(awk 'END{print NR}' "$sf" 2>/dev/null)" -le 1 ]; then settings_fmt=(-c)
+            else settings_fmt=(--indent 2); fi ;;
+          *)     settings_fmt=(--indent 2) ;;    # deeper than jq can express
+        esac
+        settings_mode="$(settings_stat_mode "$sf")" || settings_mode=""
+        settings_before="$(settings_sig "$sf")"
+        settings_tmp="$(mktemp "$sd/.settings.json.sweap.XXXXXX" 2>/dev/null)" || settings_tmp=""
+        if [ -z "$settings_tmp" ] || [ -z "$settings_mode" ] || [ -z "$settings_add" ]; then
+          settings_action="failed"
+        # The whole edit: merge the one key into whatever `env` already is, and
+        # APPEND the missing rules to whatever `permissions.allow` already is.
+        elif jq "${settings_fmt[@]}" --arg k "$settings_key" --arg addenv "$settings_addenv" --argjson add "$settings_add" '
+               (if $addenv == "1" then .env = ((.env // {}) + {($k): "1"}) else . end)
+               | (if ($add | length) > 0 then .permissions = ((.permissions // {}) | .allow = ((.allow // []) + $add)) else . end)' "$sf" > "$settings_tmp" 2>/dev/null &&
+             [ -s "$settings_tmp" ] &&
+             jq -e --arg k "$settings_key" --arg addenv "$settings_addenv" --argjson add "$settings_add" --slurpfile orig "$sf" '
+               (($orig[0] | keys) - (. | keys) | length) == 0
+               and ((($orig[0].env // {}) | keys) - ((.env // {}) | keys) | length) == 0
+               and ((($orig[0].permissions // {}) | keys) - ((.permissions // {}) | keys) | length) == 0
+               and ((($orig[0].permissions.allow // []) - (.permissions.allow // [])) | length) == 0
+               and (($add - (.permissions.allow // [])) | length) == 0
+               and (if $addenv == "1" then .env[$k] == "1" else (.env[$k] == $orig[0].env[$k]) end)' "$settings_tmp" >/dev/null 2>&1; then
+          # Last look before the rename. Everything above read the file three
+          # times; a write that landed in that window must not be reverted.
+          if [ -L "$sf" ] || [ ! -f "$sf" ] || [ "$(settings_sig "$sf")" != "$settings_before" ]; then
+            settings_action="blocked-changed"
+          elif mv "$settings_tmp" "$sf" 2>/dev/null; then
+            chmod "$settings_mode" "$sf" 2>/dev/null   # PRESERVE, never widen
+            settings_action="added"
+            settings_added_env="$settings_addenv"
+            settings_added_allow="$settings_missing"
+          else
+            settings_action="failed"
+          fi
+        else
+          settings_action="failed"
+        fi
+        [ -n "$settings_tmp" ] && rm -f "$settings_tmp"
+    fi
+  fi
+fi
+}
+
+case "${1:-}" in
+  --print-allowlist)
+    for c in $sweap_allow_cmds; do printf '%s\n' "$c"; done
+    exit 0 ;;
+  --managed-list)
+    proj="${2:-}"
+    [ -n "$proj" ] && [ -n "$plugin_root" ] || exit 2
+    managed_pairs
+    exit 0 ;;
+  --settings-state)
+    # <action>|<detail>|<missing,…>|<opted-out,…>, read-only.
+    proj="${2:-}"; [ -d "$proj" ] || exit 2
+    sync_allowed=1; settings_dry=1
+    settings_pass
+    printf '%s|%s|%s|%s\n' "$settings_action" "$settings_detail" "$settings_missing" "$settings_optout"
+    exit 0 ;;
+  --stamp)
+    [ -f "${2:-}" ] && [ -n "${3:-}" ] || exit 2
+    stamp_out="$(mktemp 2>/dev/null)" || exit 1
+    stamp_managed "$2" "$3" "$stamp_out" && cat "$stamp_out"; stamp_rc=$?
+    rm -f "$stamp_out"
+    exit "$stamp_rc" ;;
+esac
 
 # --- 1. Resolve project dir -------------------------------------------------
 
 input="$(cat 2>/dev/null || true)"
 
-have_jq=0
-command -v jq >/dev/null 2>&1 && have_jq=1
+# SessionStart `source` (startup/resume/clear/compact/fork, or `init-command`
+# from /sweap:init), parsed FIRST so that init mode is loud even when the
+# project dir cannot be resolved. Deny-list: compact|clear skip the
+# managed-file sync (step 3b); fork, init-command, empty and unknown values
+# still sync.
+src=""
+if [ "$have_jq" = "1" ]; then
+  src="$(printf '%s' "$input" | jq -r '.source // empty' 2>/dev/null)"
+else
+  src="$(printf '%s' "$input" | grep -o '"source"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -E 's/.*:[[:space:]]*"([^"]*)"/\1/')"
+fi
+init_mode=0
+[ "$src" = "init-command" ] && init_mode=1
 
 proj="${CLAUDE_PROJECT_DIR:-}"
 if [ -z "$proj" ]; then
@@ -100,20 +481,15 @@ if [ -z "$proj" ]; then
   fi
 fi
 
-[ -n "$proj" ] || exit 0
-[ -d "$proj" ] || exit 0
+if [ -z "$proj" ] || [ ! -d "$proj" ]; then
+  if [ "$init_mode" = "1" ]; then
+    printf 'sweap init: FAILED: could not tell which folder to scaffold (no CLAUDE_PROJECT_DIR, and the input names no existing "cwd"). Nothing was scaffolded.\n'
+    exit 1
+  fi
+  exit 0
+fi
 
 # --- 2. Only scaffold a real project ---------------------------------------
-
-# SessionStart `source` (startup/resume/clear/compact/fork, or `init-command`
-# from /sweap:init). Deny-list: compact|clear skip the managed-file sync
-# (step 3b); fork, init-command, empty and unknown values still sync.
-src=""
-if [ "$have_jq" = "1" ]; then
-  src="$(printf '%s' "$input" | jq -r '.source // empty' 2>/dev/null)"
-else
-  src="$(printf '%s' "$input" | grep -o '"source"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -E 's/.*:[[:space:]]*"([^"]*)"/\1/')"
-fi
 
 # A session start in a folder that is not a repo stays silent. /sweap:init there
 # used to be silent too, and read as "done" with nothing created.
@@ -136,19 +512,17 @@ case "$src" in compact|clear) sync_allowed=0 ;; esac
 # duplicate, never overwrite. Silent (the summary in step 6 is only reached on
 # the full-scaffold path; on the fast-guard path this heals quietly and exits 0).
 gitignore_action="unchanged"
+gitignore_failed=0
 gi="$proj/.gitignore"
 for gitignore_line in '.claude/main-red-*.flag' '.claude/sweap-board.md' '.claude/sweap-run.md' '.claude/audit-debt-*.flag' '.claude/sweap-merge/'; do
   if [ -f "$gi" ]; then
     if ! grep -qF "$gitignore_line" "$gi" 2>/dev/null; then
-      printf '%s\n' "$gitignore_line" >> "$gi" 2>/dev/null && gitignore_action="appended"
+      if printf '%s\n' "$gitignore_line" >> "$gi" 2>/dev/null; then gitignore_action="appended"; else gitignore_failed=1; fi
     fi
   else
-    printf '%s\n' "$gitignore_line" > "$gi" 2>/dev/null && gitignore_action="created"
+    if printf '%s\n' "$gitignore_line" > "$gi" 2>/dev/null; then gitignore_action="created"; else gitignore_failed=1; fi
   fi
 done
-
-plugin_root="${CLAUDE_PLUGIN_ROOT:-}"
-tmpl="${plugin_root%/}/templates"
 
 # --- 3b. Required-workflow self-heal (also BEFORE the fast-guard) ------------
 # Same reasoning as the gitignore self-heal: a repo that adopted sweap before a
@@ -180,94 +554,36 @@ tmpl="${plugin_root%/}/templates"
 # roadmap-lint.sh travels with it — audit-gate.sh shells out to it when
 # validating a disposition's follow-up item.
 healed_workflows=()
-hash_of() { # 12-hex prefix of sha256 of $1; "unknown" if no sha tool
-  local h=""
-  if command -v sha256sum >/dev/null 2>&1; then h="$(sha256sum "$1" 2>/dev/null | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then h="$(shasum -a 256 "$1" 2>/dev/null | awk '{print $1}')"; fi
-  if [ -n "$h" ]; then printf '%s' "$h" | cut -c1-12; else printf 'unknown'; fi
-}
+failed_managed=()
+managed_total=0
 sync_managed() { # sync_managed <src> <dest-rel> ; keeps dest in lockstep with src (stamped, then cmp'd)
-  local src="$1" rel="$2" dest="$proj/$2" tmp first="" mode=644
+  local src="$1" rel="$2" dest="$proj/$2" tmp
   [ -f "$src" ] || return 0
-  tmp="$(mktemp 2>/dev/null)" || return 0
-  # Hash of the SOURCE (plugin copy) only — never of tmp or dest.
-  local stamp stamp_body
-  # No plugin version in the stamp: a version-only change rewrote every vendored
-  # file on every release, and a .github/ diff needs a human merge (CI-touch
-  # deny) — consumer PRs #403 and #410 were stamp-only. The source hash alone moves
-  # exactly when the content does.
-  stamp_body="Code generated by sweap (source sha256:$(hash_of "$src")). DO NOT EDIT."
-  stamp="# $stamp_body"
-  IFS= read -r first < "$src" || true
-  case "$rel" in
-    *.md)   # Markdown: a `# ...` banner would RENDER as a stray H1 above the
-            # document's own title, so the stamp goes in an HTML comment. Same
-            # three lines, same cmp semantics, invisible when rendered.
-      { printf '<!-- %s -->\n' "$stamp_body"
-        printf '%s\n' '<!-- VENDORED BY SWEAP: kept in lockstep with the plugin copy on every session -->'
-        printf '%s\n' '<!-- start (except /compact and /clear); local edits are overwritten. -->'
-        cat "$src"
-      } > "$tmp" 2>/dev/null ;;
-  esac
-  [ -s "$tmp" ] || case "$first" in
-    '#!'*)  # banner AFTER the shebang so the script stays directly executable
-      mode=755
-      { printf '%s\n' "$first"
-        printf '%s\n' "$stamp"
-        printf '# VENDORED BY SWEAP: kept in lockstep with the plugin copy on every session\n'
-        printf '# start (except /compact and /clear); local edits are overwritten.\n'
-        tail -n +2 "$src"
-      } > "$tmp" 2>/dev/null ;;
-    *)      # YAML etc.: comments before `name:` are valid — banner at line 1
-      { printf '%s\n' "$stamp"
-        printf '# VENDORED BY SWEAP: kept in lockstep with the plugin copy on every session\n'
-        printf '# start (except /compact and /clear); local edits are overwritten.\n'
-        cat "$src"
-      } > "$tmp" 2>/dev/null ;;
-  esac
+  tmp="$(mktemp 2>/dev/null)" || { failed_managed+=("$rel"); return 0; }
+  if ! stamp_managed "$src" "$rel" "$tmp"; then rm -f "$tmp"; failed_managed+=("$rel"); return 0; fi
   if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then rm -f "$tmp"; return 0; fi
-  mkdir -p "$(dirname "$dest")" 2>/dev/null || { rm -f "$tmp"; return 0; }
+  mkdir -p "$(dirname "$dest")" 2>/dev/null || { rm -f "$tmp"; failed_managed+=("$rel"); return 0; }
   if cp "$tmp" "$dest" 2>/dev/null; then
-    chmod "$mode" "$dest" 2>/dev/null     # mktemp is 0600; never leave a fresh file unreadable/non-exec
+    chmod "$stamp_mode" "$dest" 2>/dev/null     # mktemp is 0600; never leave a fresh file unreadable/non-exec
     healed_workflows+=("$rel")
+  else
+    failed_managed+=("$rel")
   fi
   rm -f "$tmp"
 }
+managed_synced=0
 sync_managed_all() {
   # Only for a repo that already uses GitHub Actions — never create .github itself.
+  local s r
   if [ "$sync_allowed" = "1" ] && [ -d "$proj/.github/workflows" ] && [ -n "$plugin_root" ] && [ -d "$tmpl" ]; then
-    sync_managed "$tmpl/.github/workflows/audit-gate.yml" ".github/workflows/audit-gate.yml"
-    # The reviewer, MANAGED SINCE 0.20.0. It was copy-if-absent for six months,
-    # which meant a fix reached only repos that did not yet run a reviewer:
-    # two consumers both carried hand-edited variants, both drifted, and when
-    # both hit the same no-verdict defect (2026-09-02) there was nowhere to fix
-    # it once. Project-specific content that used to be hand-edited into the
-    # prompt now has seams — the RUNNER_LABELS and CLAUDE_REVIEWER_LOGIN repo
-    # variables, and a `review.focus` line in CLAUDE.md's `## sweap config`.
-    # Unconditional, like audit-gate.yml and unlike the playbook below: without
-    # the CLAUDE_CODE_OAUTH_TOKEN secret every step self-skips and the job is a
-    # green no-op, so installing it into a repo that does not want a reviewer
-    # costs that repo nothing.
-    sync_managed "$tmpl/.github/workflows/claude-review.yml" ".github/workflows/claude-review.yml"
-    sync_managed "${plugin_root%/}/hooks/audit-gate.sh"   ".github/scripts/audit-gate.sh"
-    sync_managed "${plugin_root%/}/hooks/roadmap-lint.sh" ".github/scripts/roadmap-lint.sh"
-    # The roadmap-only lane classifier: ci.yml's `changes` job runs this vendored
-    # copy, pre-merge-gate.sh runs the plugin's — one script, so the lane CI took
-    # and the lane the gate accepts are the same rule (see hooks/ci-lane.sh).
-    sync_managed "${plugin_root%/}/hooks/ci-lane.sh"      ".github/scripts/ci-lane.sh"
-    # The playbook, ADOPT-IF-PRESENT: only a repo that already vendors a copy
-    # gets it kept in lockstep. sweap does not itself prescribe vendoring (the
-    # CLAUDE.md and claude-review templates name "the playbook" with no path),
-    # so imposing a 1,500-line doc on every consumer would be a scope change
-    # this sync has no mandate for. But a repo that DOES vendor one — because
-    # its review workflow reads it, the same "CI needs no cross-repo access"
-    # reason the four files above are vendored — must not be left maintaining
-    # it by hand: a consumer ran a 200-turn milestone on a copy 691 lines behind,
-    # and the drift changed agent behaviour (it hand-rolled the merge mechanics
-    # sweap-merge.sh implements, and ran coordinator mode after parallel: 1
-    # became the measured default).
-    [ -f "$proj/docs/agentic-loop-playbook.md" ] &&
-      sync_managed "${plugin_root%/}/playbook/agentic-loop-playbook.md" "docs/agentic-loop-playbook.md"
+    managed_synced=1
+    managed_total=0
+    failed_managed=()   # the last pass decides: a retry that worked is not a failure
+    while IFS="$(printf '\t')" read -r s r; do
+      [ -n "$s" ] || continue
+      managed_total=$((managed_total + 1))
+      sync_managed "$s" "$r"
+    done < <(managed_pairs)
   fi
 }
 sync_managed_all
@@ -337,144 +653,47 @@ sync_managed_all
 # is inherent to any jq edit and the pre-`mv` re-check does NOT catch it (the
 # file did not change under us; jq's own output is simply lossy). Fixing it
 # needs a parser that preserves duplicates, which is out of scope here.
-settings_key='CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP'
-settings_action="unchanged"      # unchanged|created|added|skipped-source|failed|blocked-*
-settings_detail=""
-sf="$proj/.claude/settings.json"
-sd="$proj/.claude"
-settings_cr=$'\r'
+# THE ALLOWLIST rides the same pass (0.60.0). The same jq write also ensures
+# `permissions.allow` holds `Bash(<name>:*)` for each command in
+# $sweap_allow_cmds. Without it a headless default-mode session DENIES an
+# unallowlisted plugin command, and an interactive one prompts for the merge
+# driver while `Bash(gh pr merge:*)` does not, so a run routes around the
+# driver. Rules, not a PreToolUse allow hook: Claude Code parses
+# `cd <wt> && sweap-merge tick …` and `… 2>&1 | tail` itself for an allow rule,
+# and those compound shapes were about half of the recorded driver calls; a
+# hook would have to re-implement that parsing in a security-relevant allow.
+# The owner keeps the last word: a name that has a deny or ask rule (in
+# settings.json or settings.local.json) is skipped and reported, never
+# "fixed". Merge only: an existing entry is never removed or reordered, and a
+# rule for a command sweap no longer ships stays (harmless). Known limit:
+# `claude -p` in a folder that was never trusted does not read project allow
+# rules at all.
+settings_pass
 
-settings_stat_mode() { # octal mode of $1, or non-zero if neither stat dialect answers
-  local m
-  m="$(stat -c '%a' "$1" 2>/dev/null)"
-  case "$m" in [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) printf '%s' "$m"; return 0 ;; esac
-  m="$(stat -f '%Lp' "$1" 2>/dev/null)"
-  case "$m" in [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) printf '%s' "$m"; return 0 ;; esac
-  return 1
-}
-settings_sig() { # "<size> <mtime> <hash>" — the did-it-move-under-us fingerprint.
-  # mtime alone has 1-second granularity, so the content hash is what actually
-  # catches a same-second, same-size edit.
-  local s
-  s="$(stat -c '%s %Y' "$1" 2>/dev/null)"
-  case "$s" in [0-9]*\ [0-9]*) : ;; *) s="$(stat -f '%z %m' "$1" 2>/dev/null)" ;; esac
-  printf '%s %s' "${s:-nostat}" "$(hash_of "$1")"
-}
-
-if [ "$sync_allowed" != "1" ]; then
-  # /compact or /clear: a mid-run working-tree write is unwanted (see 3c).
-  settings_action="skipped-source"
-elif [ -L "$sf" ]; then
-  settings_action="blocked-symlink"
-elif [ -e "$sf" ] && [ ! -f "$sf" ]; then
-  settings_action="blocked-not-regular"
-elif [ -f "$sf" ] && { [ ! -r "$sf" ] || ! head -c 1 "$sf" >/dev/null 2>&1; }; then
-  settings_action="blocked-unreadable"
-elif [ -f "$sf" ] && [ ! -w "$sf" ]; then
-  settings_action="blocked-readonly"
-elif [ "$have_jq" != "1" ]; then
-  # No jq: refuse to guess in BOTH directions. A regex "edit" corrupts configs,
-  # and a substring grep for the key would call a file healed because the name
-  # appears inside some unrelated string. So: verified nothing, changed nothing.
-  settings_action="blocked-no-jq"
-elif [ -f "$sf" ] && grep -q "$settings_cr" "$sf" 2>/dev/null; then
-  settings_action="blocked-crlf"
-else
-  mkdir -p "$sd" 2>/dev/null
-  if [ ! -d "$sd" ] || [ ! -w "$sd" ]; then
-    settings_action="blocked-dir-unwritable"
-  elif [ ! -e "$sf" ]; then
-    # --- create -------------------------------------------------------------
-    settings_tmp="$(mktemp "$sd/.settings.json.sweap.XXXXXX" 2>/dev/null)" || settings_tmp=""
-    if [ -z "$settings_tmp" ]; then
-      settings_action="failed"
-    elif jq -n --arg k "$settings_key" '{env: {($k): "1"}}' > "$settings_tmp" 2>/dev/null &&
-         [ -s "$settings_tmp" ] &&
-         jq -e --arg k "$settings_key" '.env[$k] == "1"' "$settings_tmp" >/dev/null 2>&1; then
-      if [ -e "$sf" ] || [ -L "$sf" ]; then
-        settings_action="blocked-changed"          # someone created it while we worked
-      elif mv "$settings_tmp" "$sf" 2>/dev/null; then
-        chmod 644 "$sf" 2>/dev/null                # OUR file: mktemp is 0600, and a
-        settings_action="created"                  # settings file nobody can read is a new bug
-      else
-        settings_action="failed"
-      fi
-    else
-      settings_action="failed"
-    fi
-    [ -n "$settings_tmp" ] && rm -f "$settings_tmp"
-  else
-    # --- classify first, mutate second --------------------------------------
-    # jq failing to parse leaves $settings_state empty -> blocked-not-json. The
-    # explicit has("env") test comes BEFORE any `.env // {}`, because `//` would
-    # quietly turn a null env into an object and hide the shape problem.
-    settings_state="$(jq -r --arg k "$settings_key" '
-        if type != "object" then "not-object:" + (type)
-        elif (has("env") and ((.env | type) != "object")) then "env-not-object:" + (.env | type)
-        elif ((.env // {}) | has($k)) then "present"
-        else "absent" end' "$sf" 2>/dev/null)"
-    case "$settings_state" in
-      present) settings_action="unchanged" ;;   # any value at all, "0" included: not ours to change
-      not-object:*)     settings_action="blocked-shape";     settings_detail="${settings_state#*:}" ;;
-      env-not-object:*) settings_action="blocked-env-shape"; settings_detail="${settings_state#*:}" ;;
-      absent)
-        # Match the file's own formatting, or the "one added key" diff is a
-        # whole-file rewrite nobody can review.
-        settings_indent="$(awk '/^\t/ { print "tab"; exit } /^ / { match($0, / +/); print RLENGTH; exit }' "$sf" 2>/dev/null)"
-        case "$settings_indent" in
-          tab)   settings_fmt=(--tab) ;;
-          [1-7]) settings_fmt=(--indent "$settings_indent") ;;
-          "")    # no indented line at all: a one-line file stays one line
-            if [ "$(awk 'END{print NR}' "$sf" 2>/dev/null)" -le 1 ]; then settings_fmt=(-c)
-            else settings_fmt=(--indent 2); fi ;;
-          *)     settings_fmt=(--indent 2) ;;    # deeper than jq can express
-        esac
-        settings_mode="$(settings_stat_mode "$sf")" || settings_mode=""
-        settings_before="$(settings_sig "$sf")"
-        settings_tmp="$(mktemp "$sd/.settings.json.sweap.XXXXXX" 2>/dev/null)" || settings_tmp=""
-        if [ -z "$settings_tmp" ] || [ -z "$settings_mode" ]; then
-          settings_action="failed"
-        # The whole edit: merge the one key into whatever `env` already is.
-        elif jq "${settings_fmt[@]}" --arg k "$settings_key" '.env = ((.env // {}) + {($k): "1"})' "$sf" > "$settings_tmp" 2>/dev/null &&
-             [ -s "$settings_tmp" ] &&
-             jq -e --arg k "$settings_key" --slurpfile orig "$sf" '
-               (($orig[0] | keys) - (. | keys) | length) == 0
-               and ((($orig[0].env // {}) | keys) - (.env | keys) | length) == 0
-               and (.env[$k] == "1")' "$settings_tmp" >/dev/null 2>&1; then
-          # Last look before the rename. Everything above read the file three
-          # times; a write that landed in that window must not be reverted.
-          if [ -L "$sf" ] || [ ! -f "$sf" ] || [ "$(settings_sig "$sf")" != "$settings_before" ]; then
-            settings_action="blocked-changed"
-          elif mv "$settings_tmp" "$sf" 2>/dev/null; then
-            chmod "$settings_mode" "$sf" 2>/dev/null   # PRESERVE, never widen
-            settings_action="added"
-          else
-            settings_action="failed"
-          fi
-        else
-          settings_action="failed"
-        fi
-        [ -n "$settings_tmp" ] && rm -f "$settings_tmp"
-        ;;
-      *) settings_action="blocked-not-json" ;;
-    esac
-  fi
-fi
-
-# One message, built once, reused by the fast-guard heal path (step 4) and the
-# first-scaffold summary (step 6) so the two can never drift apart. Every
-# non-write path says WHICH condition stopped it — "blocked" without a true
-# cause is how a user spends an afternoon fixing the wrong thing.
+# One message, built once, reused by the fast-guard heal path (step 4), the
+# first-scaffold summary (step 6) and init mode, so they can never drift apart.
+# Every non-write path says WHICH condition stopped it — "blocked" without a
+# true cause is how a user spends an afternoon fixing the wrong thing.
 settings_why="It stops Claude Code's macOS memory-pressure reaper from killing a session's background Bash tasks (that reaper killed sweap's merge watcher three times in one session on 2026-09-02 and left a green PR unmerged for 26 minutes). It applies only to sessions started after it lands — it does nothing for this session."
-settings_manual="Add {\"env\":{\"$settings_key\":\"1\"}} by hand, merged into any existing \"env\" block."
+settings_allow_why="so the merge driver and sweap's other commands run without a permission prompt (a headless session denies an unallowlisted one). A command you want prompted stays prompted: give it an ask or deny rule and sweap leaves it alone."
+settings_manual="Add {\"env\":{\"$settings_key\":\"1\"}} by hand, merged into any existing \"env\" block, and a \"Bash(<name>:*)\" rule in permissions.allow for each sweap command (\`sweap-setup check\` lists any that are missing)."
+settings_commit="This is a working-tree edit in the main checkout: review it and COMMIT it (a formatter may want another layout for the array: run it on .claude/settings.json first). "
+settings_allow_list="$(printf '%s' "$settings_added_allow" | sed 's/,/, /g')"
+settings_optout_note=""
+[ -n "$settings_optout" ] && settings_optout_note="Left alone because a deny or ask rule names them: $(printf '%s' "$settings_optout" | sed 's/,/, /g'). "
 settings_msg=""
 case "$settings_action" in
   created)
-    settings_msg="sweap: added the key env.$settings_key=\"1\" to .claude/settings.json (the file did not exist, so it now holds just that key). $settings_why This is a working-tree edit in the main checkout: review it and COMMIT it. " ;;
+    settings_msg="sweap: created .claude/settings.json. It holds the key env.$settings_key=\"1\". $settings_why"
+    [ -n "$settings_added_allow" ] && settings_msg="$settings_msg It also holds the allowlist rules for $settings_allow_list, $settings_allow_why"
+    settings_msg="$settings_msg $settings_optout_note$settings_commit" ;;
   added)
-    settings_msg="sweap: added the key env.$settings_key=\"1\" to .claude/settings.json, leaving every other key and its formatting as they were. $settings_why This is a working-tree edit in the main checkout: review it and COMMIT it. " ;;
+    settings_msg="sweap:"
+    [ "$settings_added_env" = "1" ] && settings_msg="$settings_msg added the key env.$settings_key=\"1\" to .claude/settings.json, leaving every other key and its formatting as they were. $settings_why"
+    [ -n "$settings_added_allow" ] && settings_msg="$settings_msg added $settings_allow_list to permissions.allow in .claude/settings.json (appended, nothing removed), $settings_allow_why"
+    settings_msg="$settings_msg $settings_optout_note$settings_commit" ;;
   blocked-no-jq)
-    settings_msg="sweap: jq is not installed, so sweap could neither verify nor safely edit .claude/settings.json — treat env.$settings_key as UNVERIFIED and assume nothing was changed, because nothing was. $settings_manual $settings_why " ;;
+    settings_msg="sweap: jq is not installed, so sweap could neither verify nor safely edit .claude/settings.json — treat env.$settings_key and the sweap allowlist as UNVERIFIED and assume nothing was changed, because nothing was. $settings_manual $settings_why " ;;
   blocked-symlink)
     settings_msg="sweap: .claude/settings.json is a SYMLINK, so sweap changed nothing — replacing it would have written a regular file over the link and orphaned its target. $settings_manual (Edit the file the link points at.) $settings_why " ;;
   blocked-not-regular)
@@ -486,33 +705,117 @@ case "$settings_action" in
   blocked-dir-unwritable)
     settings_msg="sweap: .claude/ is missing or not writable, so sweap could not stage the edit on the same filesystem as the target and changed nothing (a cross-filesystem rename truncates the destination first, which is not a risk worth taking with your settings). $settings_manual $settings_why " ;;
   blocked-crlf)
-    settings_msg="sweap: .claude/settings.json uses CRLF line endings, so sweap changed nothing — the edit would have rewritten every line of the file to LF and buried the one-key change in a whole-file diff. Convert it to LF, or $settings_manual $settings_why " ;;
+    settings_msg="sweap: .claude/settings.json uses CRLF line endings, so sweap changed nothing — the edit would have rewritten every line of the file to LF and buried the change in a whole-file diff. Convert it to LF, or $settings_manual $settings_why " ;;
   blocked-not-json)
     settings_msg="sweap: .claude/settings.json is not valid JSON, so it was left EXACTLY as found — sweap never rewrites a file it could not parse. Fix the JSON first, then $settings_manual $settings_why " ;;
   blocked-shape)
     settings_msg="sweap: .claude/settings.json is valid JSON but its top level is ${settings_detail:-a non-object}, not an object, so sweap changed nothing. $settings_manual $settings_why " ;;
   blocked-env-shape)
     settings_msg="sweap: .claude/settings.json is valid JSON but its \"env\" is ${settings_detail:-not an object} rather than an object, so sweap changed nothing — merging a key into it would have destroyed that value. $settings_manual $settings_why " ;;
+  blocked-perm-shape)
+    settings_msg="sweap: .claude/settings.json is valid JSON but its \"permissions\" is ${settings_detail:-not an object} rather than an object, so sweap changed nothing — merging rules into it would have destroyed that value. $settings_manual $settings_why " ;;
+  blocked-perm-list)
+    settings_msg="sweap: .claude/settings.json is valid JSON but one of permissions.allow / deny / ask is not an array, so sweap changed nothing. $settings_manual $settings_why " ;;
   blocked-changed)
     settings_msg="sweap: .claude/settings.json changed on disk while sweap was preparing the edit, so the edit was DISCARDED rather than written over someone else's write; the file is exactly as that writer left it. It will be retried on your next session. $settings_why " ;;
   failed)
-    settings_msg="sweap: sweap could NOT add env.$settings_key to .claude/settings.json — staging the temp file, reading the file's permissions, or the rename failed. Nothing was changed and the file is exactly as it was; this is a failure, not a no-op. Check the permissions on .claude/ and .claude/settings.json. $settings_manual $settings_why " ;;
+    settings_msg="sweap: sweap could NOT update .claude/settings.json (env.$settings_key and the sweap allowlist) — staging the temp file, reading the file's permissions, or the rename failed. Nothing was changed and the file is exactly as it was; this is a failure, not a no-op. Check the permissions on .claude/ and .claude/settings.json. $settings_manual $settings_why " ;;
   skipped-source|unchanged) : ;;   # silent, like the managed-file sync
 esac
 
-# --- 4. Idempotency fast-guard ----------------------------------------------
+# --- 3f. The required check: retried by code until it is set (0.60.0) ---------
+# `sweap-setup github` DEFERS at /sweap:init (audit-gate.yml is not on main
+# yet), and nothing else would ever run it again: the step would depend on
+# someone remembering an [owner] line. So `github` records its outcome in
+# <git-common-dir>/sweap/required-check, and this SessionStart pass, git-local
+# and with no network of its own, launches it again — fully detached, so the
+# session start never waits — when:
+#   - audit-gate.yml is on origin/<default> (the local remote-tracking ref), and
+#   - the marker is missing or not PASS / N/A / WAIVED, and
+#   - the last attempt was 24 h ago or more. One exception: a marker that
+#     deferred because the workflow was absent, when the workflow has since
+#     landed, retries at once — and only once per version of that file, so a
+#     repeated deferral cannot fire on every session.
+# A recorded FAIL [owner] (needs admin, SSO, a disabled sweap ruleset) is named
+# in one line at most once a day. compact/clear and /sweap:init never launch it
+# (init runs `sweap-setup github` itself). SWEAP_SETUP_FOREGROUND=1 runs it in
+# the foreground (tests).
+req_msg=""
+req_field() { sed -n "s/^$1: //p" "$req_marker" 2>/dev/null | head -1; }
+if [ "$sync_allowed" = "1" ] && [ "$init_mode" != "1" ] && [ -n "$plugin_root" ] && [ -f "$plugin_root/tools/sweap-setup.mjs" ]; then
+  req_common="$(git -C "$proj" rev-parse --git-common-dir 2>/dev/null)"
+  case "$req_common" in ""|/*) : ;; *) req_common="$proj/$req_common" ;; esac
+  if [ -n "$req_common" ] && [ -d "$req_common" ]; then
+    req_dir="$req_common/sweap"; req_marker="$req_dir/required-check"; req_launched="$req_dir/required-check.launched"
+    req_state="$(req_field state)"
+    case "$req_state" in
+      PASS|N/A|WAIVED) : ;;
+      *)
+        req_branch="$(git -C "$proj" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)"; req_branch="${req_branch#origin/}"
+        [ -n "$req_branch" ] || req_branch=main
+        req_blob="$(git -C "$proj" rev-parse --verify -q "origin/$req_branch:.github/workflows/audit-gate.yml" 2>/dev/null)"
+        if [ -n "$req_blob" ] && command -v node >/dev/null 2>&1; then
+          req_now="$(date +%s)"
+          req_last="$(req_field epoch)"; case "$req_last" in ''|*[!0-9]*) req_last=0 ;; esac
+          req_lfile="$(cat "$req_launched" 2>/dev/null)"
+          req_lepoch="${req_lfile%% *}"; case "$req_lepoch" in ''|*[!0-9]*) req_lepoch=0 ;; esac
+          req_lblob=""; case "$req_lfile" in *' '*) req_lblob="${req_lfile#* }" ;; esac
+          [ "$req_lepoch" -gt "$req_last" ] && req_last="$req_lepoch"
+          req_fire=0
+          [ $((req_now - req_last)) -ge 86400 ] && req_fire=1
+          [ "$(req_field cause)" = "workflow-absent" ] && [ "$req_lblob" != "$req_blob" ] && req_fire=1
+          # One launch at a time across sessions and worktrees (they share the
+          # common dir): an atomic mkdir lock, removed when the run ends, and
+          # treated as stale after 10 minutes.
+          req_lock="$req_dir/required-check.lock"
+          if [ "$req_fire" = "1" ] && mkdir -p "$req_dir" 2>/dev/null; then
+            [ -d "$req_lock" ] && [ -n "$(find "$req_lock" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rmdir "$req_lock" 2>/dev/null
+            mkdir "$req_lock" 2>/dev/null || req_fire=0
+          else
+            req_fire=0
+          fi
+          if [ "$req_fire" = "1" ] && printf '%s %s\n' "$req_now" "$req_blob" > "$req_launched" 2>/dev/null; then
+            if [ "${SWEAP_SETUP_FOREGROUND:-}" = "1" ]; then
+              ( cd "$proj" && node "$plugin_root/tools/sweap-setup.mjs" github ) </dev/null >"$req_dir/required-check.log" 2>&1
+              rmdir "$req_lock" 2>/dev/null
+            else
+              ( cd "$proj" && nohup sh -c 'node "$1" github; rmdir "$2" 2>/dev/null' sweap-setup "$plugin_root/tools/sweap-setup.mjs" "$req_lock" </dev/null >"$req_dir/required-check.log" 2>&1 & ) >/dev/null 2>&1
+            fi
+          elif [ "$req_fire" = "1" ]; then
+            rmdir "$req_lock" 2>/dev/null
+          fi
+        fi
+        ;;
+    esac
+    # The one owner line, at most once a day (re-read: a foreground run above
+    # may just have rewritten the marker).
+    if [ "$(req_field state)" = "FAIL" ] && [ "$(req_field tag)" = "owner" ]; then
+      req_now="$(date +%s)"
+      req_n="$(cat "$req_dir/required-check.notified" 2>/dev/null)"; case "$req_n" in ''|*[!0-9]*) req_n=0 ;; esac
+      if [ $((req_now - req_n)) -ge 86400 ] && printf '%s\n' "$req_now" > "$req_dir/required-check.notified" 2>/dev/null; then
+        req_msg="sweap: audit-gate is not a required check on $(req_field repo) yet, and only you can fix it: $(req_field reason) (recorded by sweap-setup github at $(req_field at); sweap retries once a day, and \`sweap-setup check\` shows it). "
+      fi
+    fi
+  fi
+fi
 
-if [ -f "$proj/CLAUDE.md" ] && grep -qF '## sweap config' "$proj/CLAUDE.md" 2>/dev/null; then
+# --- 4. Idempotency fast-guard ----------------------------------------------
+# A SessionStart in an already-scaffolded repo stops here. /sweap:init does
+# NOT: it is the repair path, so it always goes on to the copy-if-absent pass
+# (step 5), which restores a deleted project file without touching any that
+# exist, and then reports every step (step 7).
+
+if [ "$init_mode" != "1" ] && [ -f "$proj/CLAUDE.md" ] && grep -qF '## sweap config' "$proj/CLAUDE.md" 2>/dev/null; then
   # Already scaffolded. Stay silent UNLESS a self-heal above added something —
   # a new required check appearing unannounced is worse than no check at all,
   # because nobody knows to make it required in the ruleset.
-  if [ "${#healed_workflows[@]}" -gt 0 ] || [ "$gitignore_action" != "unchanged" ] || [ -n "$settings_msg" ]; then
-    heal_msg=""
+  if [ "${#healed_workflows[@]}" -gt 0 ] || [ "$gitignore_action" != "unchanged" ] || [ -n "$settings_msg" ] || [ -n "$req_msg" ]; then
+    heal_msg="$req_msg"
     if [ "$gitignore_action" != "unchanged" ]; then
       heal_msg="sweap: $gitignore_action sweap runtime ignore rules in .gitignore (.claude/main-red-*.flag, .claude/sweap-board.md, .claude/sweap-run.md, .claude/audit-debt-*.flag, .claude/sweap-merge/) — this is a working-tree edit in the main checkout; commit it with your next ordinary PR (it fires once per newly-added rule, never in steady state). "
     fi
     heal_msg="${heal_msg}${settings_msg}"
-    [ "${#healed_workflows[@]}" -gt 0 ] && heal_msg="${heal_msg}sweap: installed/updated sweap-managed CI controls in this repo — $(printf '%s, ' "${healed_workflows[@]}" | sed 's/, $//'). These are sweap-managed (vendored so CI needs no cross-repo access) and are kept in lockstep with the plugin's copies, so this fires on first install and whenever the plugin's copy of a file changes (each file's \`# Code generated by sweap (source sha256:…)\` line says which content you now have). It is skipped on /compact and /clear and runs on startup/resume/fork. ACTION NEEDED: review the diff and commit it. If .github/scripts/ci-lane.sh is among them and your ci.yml predates the roadmap-only lane, add the template's 'changes' job and gate ONLY e2e on it (templates/.github/workflows/ci.yml) — never lint/typecheck/test/audit-gate. Enforcement then depends on your GitHub plan: on a PRIVATE FREE repo, rulesets/branch protection are unavailable (the API 403s), and the enforcement is pre-merge-gate.sh, which already refuses any 'gh pr merge' whose check rollup is not fully green — audit-gate included — so no further setup is possible or needed; note a merge from the GitHub web UI bypasses that hook and is caught only after the fact by post-merge-auditcheck.sh. On a public/org/Pro repo, additionally make 'audit-gate' a REQUIRED check pinned to the GitHub Actions app (id 15368), never 'any source'. Optional: add \`.github/scripts/*.sh linguist-generated\` and \`.github/workflows/audit-gate.yml linguist-generated\` to .gitattributes so GitHub collapses these diffs in PRs (leave it off if you want to review gate changes in PR diffs). See the playbook's 'Enforcing the audit gate in CI' section."
+    [ "${#healed_workflows[@]}" -gt 0 ] && heal_msg="${heal_msg}sweap: installed/updated sweap-managed CI controls in this repo — $(printf '%s, ' "${healed_workflows[@]}" | sed 's/, $//'). These are sweap-managed (vendored so CI needs no cross-repo access) and are kept in lockstep with the plugin's copies, so this fires on first install and whenever the plugin's copy of a file changes (each file's \`# Code generated by sweap (source sha256:…)\` line says which content you now have). It is skipped on /compact and /clear and runs on startup/resume/fork. ACTION NEEDED: review the diff and commit it. If .github/scripts/ci-lane.sh is among them and your ci.yml predates the roadmap-only lane, add the template's 'changes' job and gate ONLY e2e on it (templates/.github/workflows/ci.yml) — never lint/typecheck/test/audit-gate. Enforcement: once the files are on main, the next session start runs \`sweap-setup github\` by itself (run it by hand any time). It makes 'audit-gate' a required check pinned to the GitHub Actions app where GitHub allows one, and on a private Free repo it says why there is nothing to configure (pre-merge-gate.sh is the enforcement there, and a merge from the GitHub web UI bypasses it). \`sweap-setup check\` lists anything else left. Optional: add \`.github/scripts/audit-gate.sh linguist-generated\`, \`.github/scripts/roadmap-lint.sh linguist-generated\`, \`.github/scripts/ci-lane.sh linguist-generated\` and \`.github/workflows/audit-gate.yml linguist-generated\` to .gitattributes so GitHub collapses these diffs in PRs (leave it off if you want to review gate changes in PR diffs; name the files, not .github/scripts/*.sh, which would also collapse your own ci-status.sh and ci-summary.sh). See the playbook's 'Enforcing the audit gate in CI' section."
     if [ "$have_jq" = "1" ]; then
       jq -n --arg ctx "$heal_msg" '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:$ctx}}' 2>/dev/null || printf '%s\n' "$heal_msg"
     else
@@ -524,13 +827,28 @@ fi
 
 # --- 5. Scaffold -------------------------------------------------------------
 
-[ -n "$plugin_root" ] && [ -d "$tmpl" ] || exit 0
+if [ -z "$plugin_root" ] || [ ! -d "$tmpl" ]; then
+  if [ "$init_mode" = "1" ]; then
+    printf 'sweap init: FAILED: the plugin templates were not found next to this script (%s). Nothing was scaffolded. Reinstall the plugin (claude plugin update sweap@sweap --scope project) and run /sweap:init again.\n' "${tmpl:-<no plugin root>}"
+    exit 1
+  fi
+  exit 0
+fi
 
 existing_claude_md=0
 [ -f "$proj/CLAUDE.md" ] && existing_claude_md=1
 
+# A project that names its own backlog paths must not get the template's
+# defaults beside them on a repair run.
+cfg_backlog_file="ROADMAP.md"; cfg_backlog_dir="roadmap/"
+if [ "$existing_claude_md" = "1" ]; then
+  v="$(awk '/^backlog\.file:/ { print $2; exit }' "$proj/CLAUDE.md" 2>/dev/null)"; [ -n "$v" ] && cfg_backlog_file="$v"
+  v="$(awk '/^backlog\.dir:/ { print $2; exit }' "$proj/CLAUDE.md" 2>/dev/null)"; [ -n "$v" ] && cfg_backlog_dir="${v%/}/"
+fi
+
 created=()
 kept=()
+failed_copy=()
 
 while IFS= read -r -d '' f; do
   rel="${f#"$tmpl"/}"
@@ -539,8 +857,28 @@ while IFS= read -r -d '' f; do
     kept+=("$rel")
     continue
   fi
-  mkdir -p "$(dirname "$dest")" 2>/dev/null || continue
-  cp "$f" "$dest" 2>/dev/null && created+=("$rel")
+  case "$rel" in
+    ROADMAP.md) [ "$cfg_backlog_file" = "ROADMAP.md" ] || { kept+=("$rel"); continue; } ;;
+    roadmap/*)  [ "$cfg_backlog_dir" = "roadmap/" ] || { kept+=("$rel"); continue; } ;;
+  esac
+  # just reads `justfile` under any capitalisation, or `.justfile`; a workflow
+  # may be `ci.yaml`. A second copy beside the project's own would be a
+  # template whose steps `exit 1` on every PR.
+  case "$rel" in
+    justfile)
+      jf_other=0
+      for jf in "$proj"/[Jj][Uu][Ss][Tt][Ff][Ii][Ll][Ee] "$proj/.justfile" "$proj"/.[Jj][Uu][Ss][Tt][Ff][Ii][Ll][Ee]; do [ -e "$jf" ] && jf_other=1; done
+      [ "$jf_other" = "1" ] && { kept+=("$rel"); continue; } ;;
+    .github/workflows/ci.yml) [ -e "$proj/.github/workflows/ci.yaml" ] && { kept+=("$rel"); continue; } ;;
+  esac
+  # A .gitkeep only exists to create its directory: one that already exists
+  # (with the project's own files in it) needs nothing.
+  case "$rel" in */.gitkeep) [ -d "$(dirname "$dest")" ] && { kept+=("$rel"); continue; } ;; esac
+  if mkdir -p "$(dirname "$dest")" 2>/dev/null && cp "$f" "$dest" 2>/dev/null; then
+    created+=("$rel")
+  else
+    failed_copy+=("$rel")
+  fi
 done < <(find "$tmpl" -type f -print0 2>/dev/null)
 
 # Step 5 may have just created .github/workflows/ (audit-gate.yml + ci.yml) but
@@ -549,14 +887,99 @@ done < <(find "$tmpl" -type f -print0 2>/dev/null)
 sync_managed_all
 
 merged_claude_md=0
+merge_claude_md_failed=0
 if [ "$existing_claude_md" = "1" ] && ! grep -qF '## sweap config' "$proj/CLAUDE.md" 2>/dev/null; then
   region="$(awk '/<!-- sweap:begin -->/{flag=1;next} /<!-- sweap:end -->/{flag=0} flag' "$tmpl/CLAUDE.md" 2>/dev/null)"
-  if [ -n "$region" ]; then
-    { printf '\n'; printf '%s\n' "$region"; } >> "$proj/CLAUDE.md" 2>/dev/null && merged_claude_md=1
+  if [ -n "$region" ] && { printf '\n'; printf '%s\n' "$region"; } >> "$proj/CLAUDE.md" 2>/dev/null; then
+    merged_claude_md=1
+  else
+    merge_claude_md_failed=1
   fi
 fi
 
-# --- 6. Emit summary ---------------------------------------------------------
+# --- 7. /sweap:init: one line per step, every path -------------------------------
+# Plain text (the model relays Bash stdout), and exit 1 only on a real failure.
+
+if [ "$init_mode" = "1" ]; then
+  init_failed=0
+  list() { printf '%s, ' "$@" | sed 's/, $//'; }
+  plugin_version="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$plugin_root/.claude-plugin/plugin.json" 2>/dev/null | head -1)"
+  printf 'sweap init: plugin root %s (sweap %s), found from this script'"'"'s own path.\n' "$plugin_root" "${plugin_version:-?}"
+  [ -n "$env_root_mismatch" ] && printf 'sweap init: WARN: CLAUDE_PLUGIN_ROOT is set to %s, which is not this script'"'"'s plugin root; it was ignored.\n' "$env_root_mismatch"
+
+  # templates
+  if [ "${#failed_copy[@]}" -gt 0 ]; then
+    printf 'sweap init: templates: FAILED to create %s.\n' "$(list "${failed_copy[@]}")"; init_failed=1
+  fi
+  if [ "${#created[@]}" -gt 0 ]; then
+    printf 'sweap init: templates: created %d (%s); %d already present, none overwritten.\n' "${#created[@]}" "$(list "${created[@]}")" "${#kept[@]}"
+  elif [ "${#failed_copy[@]}" -eq 0 ]; then
+    printf 'sweap init: templates: all %d already present, none overwritten.\n' "${#kept[@]}"
+  fi
+
+  # CLAUDE.md
+  if [ "$merge_claude_md_failed" = "1" ]; then
+    printf 'sweap init: CLAUDE.md: FAILED to append the sweap config block to the existing CLAUDE.md.\n'; init_failed=1
+  elif [ "$merged_claude_md" = "1" ]; then
+    printf 'sweap init: CLAUDE.md: merged the sweap config block and playbook pointer into the existing file.\n'
+  elif grep -qF '## sweap config' "$proj/CLAUDE.md" 2>/dev/null; then
+    printf "sweap init: CLAUDE.md: has its '## sweap config' block.\n"
+  else
+    printf "sweap init: CLAUDE.md: FAILED: there is no '## sweap config' block after the scaffold ran.\n"; init_failed=1
+  fi
+
+  # managed files
+  if [ "$managed_synced" != "1" ]; then
+    printf 'sweap init: managed files: FAILED: .github/workflows/ does not exist, so the audit gate, reviewer and their scripts were not installed.\n'; init_failed=1
+  else
+    if [ "${#failed_managed[@]}" -gt 0 ]; then
+      printf 'sweap init: managed files: FAILED to write %s.\n' "$(list "${failed_managed[@]}")"; init_failed=1
+    fi
+    if [ "${#healed_workflows[@]}" -gt 0 ]; then
+      printf 'sweap init: managed files: installed or updated %s (of %d); review and commit them.\n' "$(list "${healed_workflows[@]}")" "$managed_total"
+    elif [ "${#failed_managed[@]}" -eq 0 ]; then
+      printf 'sweap init: managed files: all %d in sync with the plugin.\n' "$managed_total"
+    fi
+  fi
+
+  # .gitignore
+  if [ "$gitignore_failed" = "1" ]; then
+    printf 'sweap init: .gitignore: FAILED to write the sweap runtime ignore rules.\n'; init_failed=1
+  elif [ "$gitignore_action" = "unchanged" ]; then
+    printf 'sweap init: .gitignore: the sweap runtime ignore rules are present.\n'
+  else
+    printf 'sweap init: .gitignore: %s the sweap runtime ignore rules.\n' "$gitignore_action"
+  fi
+
+  # .claude/settings.json
+  optout_tail=""; [ -n "$settings_optout" ] && optout_tail=" Left alone (a deny or ask rule names them): $(printf '%s' "$settings_optout" | sed 's/,/, /g')."
+  case "$settings_action" in
+    unchanged)
+      if [ -n "$settings_optout" ]; then
+        printf 'sweap init: settings.json: env.%s is set and every sweap command without a deny or ask rule is allowlisted.%s\n' "$settings_key" "$optout_tail"
+      else
+        printf 'sweap init: settings.json: env.%s is set and every sweap command is allowlisted.\n' "$settings_key"
+      fi ;;
+    created|added)
+      what=""
+      [ "$settings_added_env" = "1" ] && what="env.$settings_key"
+      [ -n "$settings_added_allow" ] && what="${what:+$what and }allowlist rules for $(printf '%s' "$settings_added_allow" | sed 's/,/, /g')"
+      printf 'sweap init: settings.json: %s %s; review and commit it.%s\n' "$settings_action" "$what" "$optout_tail" ;;
+    failed|blocked-dir-unwritable|blocked-readonly|blocked-unreadable)
+      printf 'sweap init: settings.json: FAILED (%s); details below.\n' "$settings_action"; init_failed=1 ;;
+    *) printf 'sweap init: settings.json: WARN: not edited (%s); details below.\n' "$settings_action" ;;
+  esac
+  [ -n "$settings_msg" ] && printf '%s\n' "$settings_msg"
+
+  if [ "$init_failed" = "1" ]; then
+    printf 'sweap init: FAILED: see the FAILED lines above. Then run `sweap-setup check`.\n'
+    exit 1
+  fi
+  printf 'sweap init: done. Next: `sweap-setup github`, then `sweap-setup check`.\n'
+  exit 0
+fi
+
+# --- 6. Emit summary (SessionStart) ----------------------------------------------
 
 msg="sweap: scaffolded project files on first session (auto-run by the SessionStart hook)."
 
@@ -577,7 +1000,7 @@ if [ "${#healed_workflows[@]}" -gt 0 ]; then
   msg="$msg Installed sweap-managed CI controls (stamped, kept in lockstep with the plugin): $(printf '%s, ' "${healed_workflows[@]}" | sed 's/, $//'). Commit them with the workflows — audit-gate.yml calls .github/scripts/audit-gate.sh and fails without it."
 fi
 
-msg="$msg TODO before this is a working pipeline: (0) decide how the audit gate is ENFORCED: on a private Free repo rulesets are unavailable, so pre-merge-gate.sh (which requires an all-green check rollup) is the enforcement and there is nothing to configure; on a public/org/Pro repo make 'audit-gate' a REQUIRED check pinned to the GitHub Actions app (id 15368), never 'any source'; (1) fill in verify.typecheck / verify.lint / verify.e2e in CLAUDE.md's '## sweap config' block (verify.e2e is what CI runs in full as the merge gate — unit+integration+e2e; agents run only what a change touches locally); (2) fill in the '# <fill in for your stack>' recipe bodies in justfile (lint, typecheck, test, e2e, optionally services-up/services-down); (3) fill in the '<fill in for your stack>' steps in .github/workflows/ci.yml (toolchain setup, e2e prerequisites, e2e artifact path); (4) write the first milestone with /sweap:roadmap (one file per item under roadmap/ — see the playbook's 'Backlog format' section). Run /sweap:init any time to re-run or repair the scaffold."
+msg="$msg TODO before this is a working pipeline: run \`sweap-setup check\`, which prints every setup fact and tags each FAIL [agent] or [owner]. What it will name on a fresh repo: (1) the '# <fill in for your stack>' recipe bodies in justfile (lint, typecheck, test, e2e; services-up/services-down only if you have local services) — verify.typecheck / verify.lint / verify.e2e already default to \`just typecheck\` / \`just lint\` / \`just ci-local\` (verify.e2e is what CI runs in full as the merge gate); (2) the '<fill in for your stack>' steps in .github/workflows/ci.yml (toolchain setup, e2e prerequisites, e2e artifact path); (3) nothing for the required check: once these files are committed and on main, the next session start runs \`sweap-setup github\` by itself, which makes 'audit-gate' a required check where GitHub allows it or records why not; (4) the CLAUDE_CODE_OAUTH_TOKEN repo secret for the PR reviewer (yours to set: \`claude setup-token\`, then \`gh secret set\`); (5) the first milestone, with /sweap:roadmap. Run /sweap:init any time to re-run or repair the scaffold."
 
 if [ "$have_jq" = "1" ]; then
   jq -n --arg ctx "$msg" '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:$ctx}}' 2>/dev/null || printf '%s\n' "$msg"

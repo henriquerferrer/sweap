@@ -980,7 +980,8 @@ may ADD dimensions it judges necessary; it may not remove tagged ones.
   occurrence is the `reruns[]` entry with `flake_noted: true` (head, run id,
   reason, when) in that PR's state file under `.claude/sweap-merge/`, which is
   local to the machine. The driver still never reruns
-  on its own. Consumers must allowlist it in project `.claude/settings.json`:
+  on its own. It must be allowlisted in project `.claude/settings.json`, and the
+  scaffold writes that rule (with one per sweap command) on every session start:
   **`Bash(sweap-merge:*)`** — the `:*` suffix is the documented equivalent of a
   trailing ` *`, so it matches `sweap-merge watch 12` and bare `sweap-merge`,
   and the space it implies keeps it from matching some other `sweap-merge…`
@@ -1014,8 +1015,9 @@ may ADD dimensions it judges necessary; it may not remove tagged ones.
   is scoped to the verbs the loop uses — reads plus the two intentional writes
   `gh pr create` and `gh pr merge` — so `gh pr close`, `gh issue close`,
   `gh run delete`, etc. still prompt. **`Bash(sweap-merge:*)` belongs in that
-  list too** (plus `Bash(sweap-roadmap-lint:*)`, `Bash(sweap-stranded:*)` and
-  `Bash(sweap-note:*)` if those are to run unprompted): an allowlist that
+  list too**, and the scaffold puts it there with a rule for every other sweap
+  command (an explicit list, merge only; a command with a deny or ask rule is
+  left alone, which is how an owner keeps one prompted): an allowlist that
   names `Bash(gh pr merge:*)` and nothing for the driver makes the raw merge
   the frictionless path and the driver the one that prompts — which is half of
   why a consumer's first run with the driver available never used it. An advertised
@@ -1587,19 +1589,31 @@ both worth naming out loud rather than pretending away:
   - The hook is plugin-delivered, so it carries plugin-version skew — the
     original failure. The CI job does not, which is the point of having both.
 
-**Public repo, an org, or GitHub Pro.** Rulesets are available; make the check
-required and observe the rules below. The GitHub Actions app id is `15368`:
-
-    gh api -X POST repos/OWNER/REPO/rulesets --input - <<'JSON'
-    { "name": "main", "target": "branch", "enforcement": "active",
-      "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
-      "rules": [ { "type": "deletion" }, { "type": "non_fast_forward" },
-        { "type": "required_status_checks", "parameters": {
-            "strict_required_status_checks_policy": false,
-            "required_status_checks": [
-              { "context": "audit-gate", "integration_id": 15368 },
-              { "context": "ci-status",  "integration_id": 15368 } ] } } ] }
-    JSON
+**Public repo, an org, or GitHub Pro.** Rulesets are available: run
+`sweap-setup github` (`/sweap:init` runs it). It reads the repo from
+`git remote get-url origin` (never gh's `{owner}/{repo}`, which resolves to the
+upstream in a fork clone), decides "not available" from visibility and plan
+rather than from a bare 403, and creates ONE ruleset named
+`sweap: audit-gate required` on `refs/heads/main`: a required `audit-gate`
+check pinned to the GitHub Actions app (`integration_id: 15368`),
+`strict_required_status_checks_policy: false`, no bypass actors and no review
+rule. It never edits a ruleset it did not create, and it judges "already
+required" from the branch's effective rules (`GET
+repos/<o>/<r>/rules/branches/main`), so a ruleset of your own that already
+requires the pinned check is enough. It DEFERS, exit 0, while `audit-gate.yml`
+is not on `main` (a required check whose workflow never reports holds every
+PR) and when the default branch is not `main` (the workflow triggers on `main`
+only). **So the check is set automatically once the scaffold PR is merged:**
+`github` records its outcome in `<git-common-dir>/sweap/required-check`, and
+the SessionStart scaffold, which makes no network call itself, launches it
+again detached once `audit-gate.yml` is on `origin/<default>` and the record is
+not PASS / N/A / WAIVED (at once after a deferral for the missing workflow,
+otherwise at most once a day). A recorded problem only the owner can fix
+(admin rights, SSO, a sweap ruleset they disabled) is named in one session
+line at most once a day. It also reports whether the default `GITHUB_TOKEN` is
+read-only, and `sweap-setup check` re-states all of this on every run
+(`--offline` reads the record). Exit codes: 0 PASS / N/A / DEFERRED / WAIVED,
+1 a FAIL, 2 an UNKNOWN.
 
 Do NOT add a required-approving-review rule on a solo repo: GitHub forbids
 approving your own PR, so it wedges every merge. Setting
@@ -1806,11 +1820,12 @@ in-flight branch at width 1 too, and a Free-plan repo never reports BEHIND.
 | `claude --continue` / `--resume` | Reopen a session after a crash/reboot from its on-disk transcript. Not run protection: end runs via `turns`/frontier | User |
 | `/sweap:board` (read-only viewer) | Local loopback page showing the live run (frontier/in-flight/open-PRs/hand-offs/blocked) + backlog + dep graph; derives state from item files + git + PRs, never touches pipeline state; offers optional phone alerts | User runs; safe during autonomous runs |
 | `/sweap:handoff <id>` | Walks one `[attended]` hand-off with the human, then flips it to done through a gated PR on their explicit confirmation | User runs; interactive only |
-| `sweap-merge watch <n>` (`sweap-merge status`) | Background merge driver for one PR: waits on the base branch's expected checks pinned to the head, runs the merge gate, merges, runs the post-merge hooks; exits with one terminal word. Run via Bash `run_in_background: true`; Monitor optional. A bare command because the plugin's `bin/` is on the Bash tool's PATH — `$CLAUDE_PLUGIN_ROOT` is unset in a model-issued Bash call. Allowlist `Bash(sweap-merge:*)` | Claude (the session that owns the PR) |
+| `sweap-merge watch <n>` (`sweap-merge status`) | Background merge driver for one PR: waits on the base branch's expected checks pinned to the head, runs the merge gate, merges, runs the post-merge hooks; exits with one terminal word. Run via Bash `run_in_background: true`; Monitor optional. A bare command because the plugin's `bin/` is on the Bash tool's PATH — `$CLAUDE_PLUGIN_ROOT` is unset in a model-issued Bash call. Allowlisted as `Bash(sweap-merge:*)` by the scaffold | Claude (the session that owns the PR) |
 | `/sweap:product-check` (and `sweap:product-check-workflow`) | The whole product from its users' roles, for what no per-screen or per-PR check sees: a code task walkthrough, a navigation-structure review and, when the e2e harness gives a throwaway local copy, a live task test, verified, merged and compared with the last check. Runs unattended at every milestone end (launched by `/sweap:milestone-audit` after the audit workflow); files one note per problem (harm-class gaps, everything else as `review: required` direction notes). `sweap-product-check land` lands the report after the audit record | The milestone goal, unattended; or the user, by hand |
 | `/sweap:unblock <id>` | Walks one `[blocked]` question with the human — prepares the fork, never answers it — then closes it through a gated PR (`todo` + authored spec, or `done`) | User runs; interactive only |
 | `sweap:run` (workflow) | The per-item loop held in a script: frontier before every item (`sweap-frontier`), one fresh implementer per item, the `merge-watcher` agent for the CI wait, a fresh fixer per red; strictly serial; `{ids, milestone}` scope it to the kickoff's batch and then one milestone. Pauses at a 5-hour limit (twice per run, interactive subscription session only), stops at a weekly wall, a dead agent or a red base; a relaunch is a fresh launch with the same args (the frontier is live) | The run session, from the goal's driver sentence; a human only pastes the goal |
 | `sweap-fleet` | Can the self-hosted runner fleet run this repo's CI: the label sets CI targets (from the newest run of each workflow) against the runners online, plus runner versions retiring within a week. Read-only JSON. The run's Resume stage, the `merge-watcher` and `/sweap:milestone` all ask it, so a dead fleet stops a run instead of queueing a PR per item | Claude (any stage), or the user |
+| `sweap-setup check [--offline]` / `sweap-setup github` | The setup facts as code: `check` prints one line per fact (PASS/FAIL/WARN/UNKNOWN/WAIVED/N/A, each FAIL tagged `[agent]` or `[owner]`, exit 1 only on a FAIL); `github` makes `audit-gate` a required check pinned to the Actions app where GitHub allows it, and records the outcome; the SessionStart scaffold re-runs it detached until it is set. `/sweap:init` runs both and loops on `[agent]` FAILs | Claude (`/sweap:init`), or the user |
 
 ## Model policy
 

@@ -302,8 +302,9 @@ the Bash tool's PATH while the plugin is enabled). It waits on the base
 branch's expected checks pinned to the head, runs the merge gate, merges and
 runs the post-merge hooks, and ends the turn while it waits;
 `sweap-merge status` reports what it is doing. Never hand-roll the wait, and
-never reach for `gh pr merge` instead. Allowlist `Bash(sweap-merge:*)` in the
-project's `.claude/settings.json`.
+never reach for `gh pr merge` instead. The scaffold allowlists
+`Bash(sweap-merge:*)` in the project's `.claude/settings.json` (`sweap-setup
+check` says if it is missing).
 
 Record the run. Write `.claude/sweap-run.md` (gitignored; the scaffold adds the
 rule) with exactly the resolution above — this is the only place the run's
