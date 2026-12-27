@@ -105,10 +105,12 @@ merged or could not do. Then, in this order:
      locally, agents run only the part a change touches). Change a `verify.*`
      line only if this project's gate is not a just recipe. **A recipe the
      project has no real command for yet (no code yet) keeps its stub**:
-     report it as open. `sweap-setup check` shows it as a `WARN`, not a
-     `FAIL`: the gate recipe fails on purpose, so the first PR (in practice
-     the first `/sweap:roadmap` plan PR) cannot merge until the recipes are
-     filled for the project's stack, and the first run can still start.
+     report it as open.
+     No stack yet? It is the owner's call: /sweap:roadmap asks it (unattended, file a direction note). Never pick one yourself.
+     `sweap-setup check` shows it as a `WARN`, not a `FAIL`: the gate recipe
+     fails on purpose, so no PR can merge until the recipes are filled for the
+     project's stack (in a new repo, `/sweap:roadmap`'s toolchain PR fills
+     them), and the first run can still start.
      Never replace a stub with `echo` or `true` — CI would then pass without
      checking anything, and `sweap-setup check` flags it.
    - every `<fill in for your stack>` step in `.github/workflows/ci.yml` (or

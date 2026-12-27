@@ -40,14 +40,13 @@ If the project declares a design system (tokens + primitives), product-visible
 UI is built from it, never ad hoc:
 
 - **Tokens** — the project's committed named color/spacing/radius/type tokens
-  (e.g. a Tailwind v4 `@theme` block, CSS custom properties, or an equivalent
-  theme file). Reference tokens by name (`bg-primary`, `text-surface`); never
-  invent raw values.
-- **Primitives** — the project's committed UI component library (e.g. shadcn/ui
-  components in a `components/ui/` directory). Compose these; do not hand-roll
+  (CSS custom properties, a styling framework's theme block, or an equivalent
+  theme file). Reference tokens by name; never invent raw values.
+- **Primitives** — the project's committed UI component library (whichever
+  one it uses, wherever it lives). Compose these; do not hand-roll
   buttons, inputs, dialogs, tables, or state components.
-- **Never invent values.** No raw hex, no arbitrary utility values
-  (`bg-[#3b82f6]`, `p-[13px]`). The "no arbitrary values" lint enforces this and
+- **Never invent values.** No raw hex, no one-off values (a literal colour or
+  a hand-picked spacing in place of a token). The "no arbitrary values" lint enforces this and
   is a HARD gate — but only once the project's design system exists (see below).
 
 If the project has not declared a design system yet (no primitive components, no
@@ -234,7 +233,7 @@ personality come from the project's tokens).
 | Scheduling / calendar | schedulable time-grid + booking flow | Cal.com, Calendly, booking apps |
 | Billing / invoices | invoice/receipt + line-item detail | Stripe, QuickBooks, Wave, Ramp |
 | Record / entity registry | filterable data-table + detail panel | Linear, Attio, Notion databases |
-| Ops dashboard | metric tiles + utilization viz | Vercel/Stripe dashboards, analytics tools |
+| Ops dashboard | metric tiles + utilization viz | hosting and payments consoles, analytics tools |
 | Empty/loading/error | in-app states along a journey | Mobbin `search_flows`, query phrased as a journey |
 
 `search_screens` (always `mode: "deep"`) retrieves one screen; `search_flows`
@@ -332,7 +331,7 @@ These are objective and DO block:
   so requiring the mechanism to exist is the only leverage it has.
 
 Anything the exploratory Tier-1 loop finds that should stay fixed becomes a new
-deterministic Playwright/axe test.
+deterministic browser + accessibility test.
 
 ## 7. Enforcement split
 

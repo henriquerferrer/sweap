@@ -3,12 +3,15 @@
 # that are code, not a checklist. `sweap-setup check [--offline]` states every
 # setup fact (PASS/FAIL/WARN/UNKNOWN/WAIVED/N/A, each FAIL tagged [agent] or
 # [owner]); `sweap-setup github` makes audit-gate a required check where GitHub
-# allows it. /sweap:init runs both. Same resolution mechanism as bin/sweap-merge
-# (read its header): the plugin root is recovered from this script's own real
-# path because ${CLAUDE_PLUGIN_ROOT} is unset in a model-issued Bash call.
+# allows it. /sweap:init runs both. `sweap-setup stack-state` says whether the
+# repo has a stack yet (/sweap:roadmap runs it). Same resolution mechanism as
+# bin/sweap-merge (read its header): the plugin root is recovered from this
+# script's own real path because ${CLAUDE_PLUGIN_ROOT} is unset in a
+# model-issued Bash call.
 #
 #   sweap-setup check [--offline]
 #   sweap-setup github
+#   sweap-setup stack-state
 set -u
 
 self=$0

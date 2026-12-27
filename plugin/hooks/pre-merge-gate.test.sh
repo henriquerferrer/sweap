@@ -278,7 +278,7 @@ if [ "$(printf '%s' "$w1r" | grep -o "'! gh pr merge 42 --squash --match-head-co
 else bad "w1b) the ! line, once and pinned" "got: $w1r"; fi
 
 # (w1c) who gets the line, and what follows it
-if printf '%s' "$w1r" | grep -q 'In a /sweap:handoff or /sweap:unblock walk' \
+if printf '%s' "$w1r" | grep -q 'In a /sweap:handoff or /sweap:unblock walk, and for the toolchain PR of /sweap:roadmap (it has no item), the human is at the prompt' \
    && printf '%s' "$w1r" | grep -q 'no hook fires on a ! line' \
    && printf '%s' "$w1r" | grep -q "run 'sweap-merge watch 42' again" \
    && printf '%s' "$w1r" | grep -q "Anywhere else, record it as a question" \

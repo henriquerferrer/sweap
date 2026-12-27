@@ -71,7 +71,7 @@ check "valid todo item passes (item dep resolves; bare milestone dep allowed)" 0
 # already authored says `## Acceptance (e2e)`, and an item that splits its criteria across
 # layers wants to say so in the heading. All three spellings must lint, or the vocabulary
 # change silently invalidates the whole existing backlog.
-for heading in '## Acceptance' '## Acceptance (e2e)' '## Acceptance (vitest + e2e)'; do
+for heading in '## Acceptance' '## Acceptance (e2e)' '## Acceptance (unit + e2e)'; do
   mk F1.7.md "---
 id: F1.7
 title: acceptance heading variants
@@ -110,7 +110,7 @@ review-dimensions: []
 - **Interfaces:** none
 - **Out of scope:** everything else
 
-## Acceptance (vitest + e2e)
+## Acceptance (unit + e2e)
 
 ## Notes
 nothing asserted
@@ -652,7 +652,7 @@ $3
 - **Interfaces:** none
 - **Out of scope:** everything else
 
-## Acceptance (vitest)
+## Acceptance (unit)
 - it works
 $4"
 }

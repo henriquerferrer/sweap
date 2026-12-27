@@ -432,7 +432,7 @@ trivial (this flatness is a format contract, not a style preference):
 
 **Authoring `## Acceptance` — each criterion names its LAYER.** The heading is
 `## Acceptance`; `roadmap-lint.sh` matches it as a prefix, so
-`## Acceptance (e2e)` and `## Acceptance (vitest + e2e)` are equally valid and
+`## Acceptance (e2e)` and `## Acceptance (unit + e2e)` are equally valid and
 no existing item has to be rewritten. What changed is the default reading: the
 bare `(e2e)` used to be the only spelling, and an acceptance heading is a strong
 nudge — so a pure rule check that a cheap route-level test asserts perfectly well
@@ -703,7 +703,7 @@ Each item file carries `review-dimensions: [...]` frontmatter, drawn from the pr
     roadmap follow-up, never an auto-block (the VLM judge is ~69.5% human-aligned
     and can mode-collapse). Browser control (claude-in-chrome / webapp-testing) is
     the loop's hands and stays exploratory — never a CI gate; whatever should stay
-    fixed becomes a deterministic Playwright/axe test.
+    fixed becomes a deterministic browser + accessibility test.
   For net-new or redesign/composition UI work the implementer MUST consult Mobbin
   when available and record the archetype + reference app(s) (or a `Mobbin
   unavailable: <reason>` note) in the item's spec or the PR. A behavior-preserving retrofit is
