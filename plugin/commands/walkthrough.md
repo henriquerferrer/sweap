@@ -207,8 +207,9 @@ edit an existing idea or discovered note; state the expected result before the
 human has looked; render the verdict itself; or run unattended — this command
 requires a human in the session, like `/sweap:handoff` and `/sweap:unblock`.
 
-**It is offered, never mandated.** `/sweap:milestone` surfaces it at kickoff and takes
-no for an answer, every time, without escalating. Mandating attendance is the one
+**It is there when you ask for it, never suggested and never mandated.**
+Nothing else in sweap names this command (the owner's call, 2026-12-27): it runs
+only when you type it. Mandating attendance is the one
 variable with a large null result against it: an identical checklist mandated
 across 101 hospitals and 215,711 procedures moved outcomes at P = 0.13, and
 checklist *usage* has been observed holding near 90% while *completion* fell from

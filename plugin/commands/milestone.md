@@ -120,7 +120,7 @@ already enforces, does not.
   stays in `discovered/archive/`, greppable by `declined: parked`; moving it
   back re-opens it.
 - **No class, and a human filed it** (its `discovered_by:` starts with `owner (` or
-  names a walkthrough or hand-off session, or its body records what the owner
+  names a hand-off or other owner session, or its body records what the owner
   said or saw) **→ leave it in the inbox** and list
   it with the `direction` notes below. The bar filters what agents noticed,
   never what the owner asked for; `/sweap:roadmap` decides it with them.
@@ -240,8 +240,8 @@ Two exits from this, both narrow:
   command's steps by name rather than copying its templates, so this file is
   the only place the goal text lives.
 
-Walkthrough reminder (see `/sweap:walkthrough`). Before printing any goal, ask the lib
-whether a shipped milestone has never been walked:
+Demo reminder. Before printing any goal, ask the lib for the latest shipped
+milestone:
 
 ```bash
 node --input-type=module -e '
@@ -258,26 +258,13 @@ If it names a milestone with `sessions: 0`, print **one line** before the goal,
 next to any runner-retirement line. It is a reminder, not a question:
 
 ```
-Reminder: <Mprev> shipped <n> items and nobody has walked it. Run /sweap:walkthrough <Mprev> (~35 min) when you have time, or /sweap:demo <Mprev> to film what it delivered; walkthrough findings go to discovered/ for the next /sweap:milestone to triage.
+Reminder: <Mprev> shipped <n> items. /sweap:demo <Mprev> films what it delivered.
 ```
 
-Do not ask, do not wait for an answer, and never start `/sweap:walkthrough` or `/sweap:demo` from here.
-The kickoff goes straight on to the goal. This used to be a "test it now or
-later?" question; the maintainer cut it to a reminder (2026-11-05) because a
-question at kickoff holds the run for something that is optional.
-
-**Remind every time and escalate never.** A mandate is the one variable with a
-large null result against it (an identical checklist mandated across 101
-hospitals and 215,711 procedures moved outcomes at P = 0.13), and checklist
-*completion* decays invisibly beneath stable *usage* (81.7% → 53.2%), so the
-presence of a session sheet, the only thing an escalation could key on, is
-exactly the signal that cannot detect the failure. What is watched instead is
-yield: if `stats.dry` reaches 3, add to the reminder that the last 3 walkthroughs
-found nothing, and recommend cutting `/sweap:walkthrough` back to a UI-only spot-check.
-
-Non-interactive kickoffs (any headless driver) put the reminder in their
-notification instead; `/sweap:walkthrough` requires a human in the session and must
-never run unattended.
+Do not ask, do not wait for an answer, and never start `/sweap:demo` from here.
+The kickoff goes straight on to the goal: a question at kickoff holds the run for
+something that is optional. Non-interactive kickoffs (any headless driver) put
+the reminder in their notification instead.
 
 Environment pre-flight (parity — see the playbook's "Environment parity"
 section). Do this **yourself** — the user should never bring up services by

@@ -16,8 +16,8 @@ nothing else up front — a run session, and equally any agent it delegates a
 range of items to (hand that agent this section; never rewrite it for it). Every
 other section is reference: read it when its situation arrives, by heading —
 `sed -n '/^## Blocked items/,/^## /p' <this file>` — using the table that closes
-this section. Commands (`/sweap:milestone-audit`, `/sweap:unblock`, `/sweap:handoff`,
-`/sweap:walkthrough`) name the sections they need.
+this section. Commands (`/sweap:milestone-audit`, `/sweap:unblock`, `/sweap:handoff`) name
+the sections they need.
 
 ### Hard rules
 
@@ -247,8 +247,8 @@ the commands the human should run; the board derives them. Then notify (when
 hand-off with `/sweap:handoff <id>`. Delete the run file on `goal-met`,
 `frontier-empty` or `turns-exhausted`; keep it on `awaiting-human`. When the run
 finished a milestone (every item under it done), end your report to the human
-with one reminder line, never a question: `<M> is done: /sweap:walkthrough <M>
-to walk it with me, or /sweap:demo <M> to film what it delivered.`
+with one reminder line, never a question: `<M> is done: /sweap:demo <M> to
+film what it delivered.`
 
 ### When this happens, read that
 
@@ -320,10 +320,10 @@ overrides only the keys that differ from the baked defaults. The keys:
   check-in), not an item — the items run inside the workflow — so the bound is
   a backstop against a session relaunching a stopped workflow forever, not a
   measure of work.
-- **`test.url`** / **`test.seed`** — optional: the URL `/sweap:walkthrough`'s
+- **`test.url`** / **`test.seed`** — optional: the local URL a hand-run
   acceptance pass opens (never production) and the ONE command allowed to create
-  test data. Undeclared, `/sweap:walkthrough` opens nothing and seeds nothing by
-  itself — the human drives. The product check's live arm uses `test.seed`
+  test data. Undeclared, nothing is opened or seeded on its own — the human
+  drives. The product check's live arm uses `test.seed`
   only when it takes the per-run database from the environment; otherwise it
   seeds through the UI.
 
@@ -1719,8 +1719,7 @@ door. The doctrine:
   the audit record (during debt CI reds every PR); the next kickoff lands any
   finished report that has none. The board's Overview shows each audited
   milestone's check (`ran`, `live skipped`, `missing` ...), the "is complete"
-  notification says it too, `/sweap:walkthrough` reads the latest report, and
-  the go-live hand-off reads out its **Before go-live** list.
+  notification says it too, and the go-live hand-off reads out its **Before go-live** list.
 
 ### UI audit
 
