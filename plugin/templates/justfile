@@ -3,17 +3,18 @@
 # sweap config, .github/workflows/*.yml) depends on — keep them stable. Recipe
 # BODIES below are stack-specific stubs: replace every `# <fill in for your
 # stack>` with your project's real command.
+# No stack yet? It is the owner's call: /sweap:roadmap asks it (unattended, file a direction note). Never pick one yourself.
 
 set shell := ["bash", "-uc"]
 
 default: lint typecheck
 
 lint:
-    # <fill in for your stack>, e.g. `eslint .` / `ruff check .` / `cargo clippy`
+    # <fill in for your stack>: the linter's check command
     echo "lint: <fill in for your stack>" && exit 1
 
 typecheck:
-    # <fill in for your stack>, e.g. `tsc --noEmit` / `mypy .` / `cargo check`
+    # <fill in for your stack>: the type checker, or the compiler's check-only mode
     echo "typecheck: <fill in for your stack>" && exit 1
 
 # Bring up local test services (e.g. a database or mock mail server) for the

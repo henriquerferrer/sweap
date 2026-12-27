@@ -10,7 +10,7 @@ read a section when its situation arrives. Specs live in
 
 ## sweap config (read by pipeline commands — override only what differs)
 ```
-verify.typecheck: just typecheck           # the justfile recipe holds the stack's command (e.g. tsc --noEmit / mypy . / cargo check)
+verify.typecheck: just typecheck           # the justfile recipe holds the stack's command
 verify.lint:      just lint
 verify.e2e:       just ci-local            # what CI runs as the authoritative merge gate: the FULL suite (unit+integration+e2e). Locally, run only the part your change touches.
 backlog.file:     ROADMAP.md

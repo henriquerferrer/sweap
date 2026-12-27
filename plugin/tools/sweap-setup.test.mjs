@@ -443,7 +443,7 @@ test("check on a freshly scaffolded, unfilled project: the justfile and ci.yml s
   const d = filledProject({ fill: false });
   const r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
   assert.match(lineOf(r, "stubs"), /^WARN\s+stubs: justfile recipe\(s\) lint, typecheck, test, e2e still `exit 1`.*ci\.yml still has template stubs/);
-  assert.match(lineOf(r, "stubs"), /The gate recipe fails on purpose, so the first PR \(in practice the first \/sweap:roadmap plan PR\) cannot merge until the recipes are filled for this project's stack\./);
+  assert.match(lineOf(r, "stubs"), /The gate recipe fails on purpose, so no PR can merge until the recipes are filled for this project's stack \(in a new repo, \/sweap:roadmap's toolchain PR fills them\)\./);
   assert.ok(!r.lines.some((l) => /^FAIL\s+stubs/.test(l)), "never a FAIL: a new project's first run must be able to start");
   assert.equal(stateOf(r, "verify"), "PASS", "the template now ships just typecheck / just lint / just ci-local");
 });
@@ -956,4 +956,260 @@ test("check: someone else's DISABLED ruleset is not sweap's — the line stays [
     "GET repos/me/proj/rulesets": OK([{ id: 3, name: "main gate", enforcement: "disabled" }, { id: 4, name: "tags", enforcement: "active" }]) });
   const r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
   assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[agent\]: audit-gate is not a required check on main yet/);
+});
+
+// --- 0.62.0: the stack question ---------------------------------------------------
+// `sweap-setup stack-state` is the trigger for /sweap:roadmap's stack question.
+// `present` needs POSITIVE evidence (a manifest, lockfile or build file, or a
+// source file) outside dot-folders, the scaffold's own files and the backlog.
+// The nine shapes mirror the cases the rule was measured on; the rest are the
+// hostile review's reproductions.
+
+import { stackState, stackAllowlist, stackEvidence } from "./sweap-setup.mjs";
+
+const put = (d, rel, text = "x\n") => { mkdirSync(dirname(join(d, rel)), { recursive: true }); writeFileSync(join(d, rel), text); };
+const commitAll = (d) => { git(d, "add", "-A"); git(d, "commit", "-q", "-m", "c"); };
+function shape({ fill = false, commit = true, files = [] } = {}) {
+  const d = filledProject({ fill, commit: false });
+  for (const f of files) put(d, f);
+  if (commit) commitAll(d);
+  return d;
+}
+const state = (d) => stackState({ cwd: d });
+
+const SHAPES = [
+  { name: "a fresh scaffold, committed", files: [], want: "none" },
+  { name: "a scaffold plus README and LICENSE, nothing committed yet", commit: false, files: ["README.md", "LICENSE"], want: "none" },
+  { name: "a shell-only plugin repo with no manifest", files: ["AGENTS.md", "docs/research/memo.md", "test.sh", "scripts/check.sh", "plugin/bin/tool"], want: "present (2 files): test.sh, scripts/check.sh" },
+  { name: "an Xcode app with no manifest", files: ["App.xcodeproj/project.pbxproj", "App/App.swift"], want: "present (2 files): App.xcodeproj/project.pbxproj, App/App.swift" },
+  { name: "a polyglot monorepo with no root manifest, untracked", commit: false, files: ["apps/web/package.json", "apps/api/go.mod"], want: "present (2 files): apps/api/go.mod, apps/web/package.json" },
+  { name: "code written but not committed", commit: false, files: ["src/index.ts"], want: "present (1 file): src/index.ts" },
+  { name: "a Go service with a Dockerfile and an e2e package", files: ["go.mod", "go.sum", "cmd/server/main.go", "Dockerfile", "e2e/package-lock.json"], want: "present (5 files): Dockerfile, go.mod, go.sum, e2e/package-lock.json, cmd/server/main.go" },
+  { name: "a JS workspace monorepo", files: ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "turbo.json", "apps/web/src/main.ts", "packages/ui/index.ts", "packages/ui/button.ts"], want: "present (6 files): package.json, pnpm-lock.yaml, pnpm-workspace.yaml, packages/ui/button.ts, packages/ui/index.ts, …" },
+  { name: "a single package whose toolchain PR landed (stubs filled)", fill: true, files: ["package.json", "tsconfig.json", "test/status.test.ts"], want: "present (3 files): package.json, tsconfig.json, test/status.test.ts" },
+];
+for (const s of SHAPES) {
+  test(`stack-state, ${s.name}: ${s.want.split(":")[0]}`, () => {
+    const r = state(shape(s));
+    assert.equal(r.line, s.want, r.files.join("\n"));
+    assert.equal(r.exit, 0);
+  });
+}
+
+test("stack-state: OS, editor and tool clutter, community files and .github/ metadata are not a stack (review B1)", () => {
+  const clutter = [".DS_Store", "Thumbs.db", ".idea/workspace.xml", ".idea/misc.xml", ".vscode/settings.json", "proj.code-workspace",
+    "CONTRIBUTING.md", "CHANGELOG.md", "SECURITY.md", "CODE_OF_CONDUCT.md", ".editorconfig",
+    ".github/CODEOWNERS", ".github/pull_request_template.md", ".github/ISSUE_TEMPLATE/bug.md", ".github/dependabot.yml", ".github/FUNDING.yml",
+    ".github/workflows/deploy.yml", ".superpowers/brainstorm/abc123/content/layout.html", ".superpowers/brainstorm/abc123/.last-port",
+    "docs/a.md", "docs/logo.png", "notes.txt", "design/mock.png"];
+  for (const f of clutter) assert.equal(state(shape({ files: [f] })).line, "none", f);
+  assert.equal(state(shape({ files: clutter })).line, "none", "all of it at once");
+});
+
+test("stack-state: a docs/ site and root files that only start with README or LICENSE are a stack (review S7)", () => {
+  assert.equal(state(shape({ files: ["docs/Gemfile", "docs/_config.yml", "docs/index.html"] })).line, "present (2 files): docs/Gemfile, docs/index.html");
+  assert.equal(state(shape({ files: ["readme_tool.py", "LICENSE_check.sh"] })).line, "present (2 files): LICENSE_check.sh, readme_tool.py");
+});
+
+test("stack-state: the exclusions are prefixes, never substrings (review S6)", () => {
+  assert.equal(state(shape({ files: ["src/docs/app.ts"] })).line, "present (1 file): src/docs/app.ts");
+  assert.equal(state(shape({ files: ["apps/roadmap/x.go"] })).line, "present (1 file): apps/roadmap/x.go");
+  assert.equal(state(shape({ files: ["roadmap/server.ts"] })).line, "none", "the backlog folder itself is sweap's, by design");
+});
+
+test("stack-state: present names up to five evidence paths, manifests first", () => {
+  const files = ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/e.ts", "src/f.ts", "lib/x/package.json"];
+  assert.equal(state(shape({ files })).line, "present (7 files): lib/x/package.json, src/a.ts, src/b.ts, src/c.ts, src/d.ts, …");
+});
+
+test("stackEvidence: manifests by name, source by extension, nothing in a dot-folder", () => {
+  for (const f of ["requirements-dev.txt", "api/App.csproj", "Foo.sln", "build.gradle.kts", "Dockerfile.prod", "x.gemspec", "web/App.vue", "web/Page.svelte", "site/index.htm", "a/b/c.rs", "Main.JAVA"]) assert.ok(stackEvidence(f), f);
+  for (const f of ["README", "README.md", "notes.txt", "config.yml", "data.json", "logo.svg", ".eslintrc.js", ".storybook/main.ts", ".github/scripts/deploy.sh", "Makefile.md", "go.mod.bak"]) assert.ok(!stackEvidence(f), f);
+});
+
+test("stack-state: ignored files never count (dependencies, env files)", () => {
+  const d = shape({ files: [] });
+  writeFileSync(join(d, ".gitignore"), readFileSync(join(d, ".gitignore"), "utf8") + "node_modules/\nvendor/\n");
+  put(d, "node_modules/left-pad/index.js"); put(d, "vendor/lib.rb");
+  assert.equal(state(d).line, "none");
+});
+
+test("stack-state: .claude/ is not a stack, a worktree under it either; inside the worktree its own code counts", () => {
+  const d = shape({ files: [".claude/settings.local.json", ".claude/hooks/app.py", ".claude/agents/helper.md"] });
+  assert.equal(state(d).line, "none");
+  git(d, "worktree", "add", "-q", ".claude/worktrees/wt", "-b", "wt");
+  put(join(d, ".claude", "worktrees", "wt"), "src/main.go");
+  assert.equal(state(d).line, "none", "the main checkout ignores Claude Code's worktree folder");
+  assert.equal(state(join(d, ".claude", "worktrees", "wt")).line, "present (1 file): src/main.go");
+});
+
+test("stack-state: the backlog paths come from the sweap config", () => {
+  const d = shape({ files: [] });
+  writeFileSync(join(d, "CLAUDE.md"), readFileSync(join(d, "CLAUDE.md"), "utf8").replace(/^backlog\.file:.*$/m, "backlog.file:     PLAN.md").replace(/^backlog\.dir:.*$/m, "backlog.dir:      backlog/"));
+  put(d, "backlog/tool.py");
+  assert.equal(state(d).line, "none");
+  put(d, "roadmap/tool.py");
+  assert.equal(state(d).line, "present (1 file): roadmap/tool.py", "roadmap/ is not the backlog here");
+});
+
+test("stack-state: the same answer from a subdirectory", () => {
+  const d = shape({ files: ["docs/a.md"] });
+  assert.equal(state(join(d, "docs")).line, "none");
+  put(d, "src/a.c");
+  assert.equal(state(join(d, "docs")).line, "present (1 file): src/a.c");
+});
+
+test("stack-state: a path in a merge conflict is listed once per stage by git, and counted once", () => {
+  const d = shape({ files: ["main.c"] });
+  git(d, "checkout", "-q", "-b", "side"); put(d, "main.c", "side\n"); commitAll(d);
+  git(d, "checkout", "-q", "main"); put(d, "main.c", "main\n"); commitAll(d);
+  spawnSync("git", ["-c", "user.email=t@example.invalid", "-c", "user.name=t", "merge", "-q", "side"], { cwd: d, encoding: "utf8" });
+  assert.ok(sh(d, "git", ["ls-files", "-c"]).split("\n").filter((l) => l === "main.c").length > 1, "the fixture really is conflicted");
+  assert.equal(state(d).line, "present (1 file): main.c");
+});
+
+test("stack-state outside a git repo: unknown, exit 1, never none", () => {
+  const r = state(tmp("nogit-stack-"));
+  assert.equal(r.line, "unknown (this folder is not a git repository)");
+  assert.equal(r.exit, 1);
+  assert.equal(r.state, "unknown");
+});
+
+test("stack-state's scaffold set is derived from the scaffold: every template file and every managed file is excluded", () => {
+  const d = shape({ files: ["docs/agentic-loop-playbook.md"] });
+  const allowed = stackAllowlist(d);
+  const tmplFiles = execFileSync("find", [".", "-type", "f"], { cwd: join(PLUGIN, "templates"), encoding: "utf8" }).split("\n").filter(Boolean).map((p) => p.replace(/^\.\//, ""));
+  assert.ok(tmplFiles.length >= 9, tmplFiles.join(" "));
+  const managed = execFileSync("bash", [SCAFFOLD, "--managed-list", d], { encoding: "utf8" }).split("\n").filter(Boolean).map((l) => l.split("\t")[1]);
+  assert.ok(managed.includes(".github/scripts/audit-gate.sh"), managed.join(" "));
+  for (const rel of [...tmplFiles, ...managed, ".gitignore", ".claude/settings.json", "Justfile", ".justfile", ".github/workflows/ci.yaml", "ROADMAP.md", "roadmap/F1.1.md"]) assert.ok(allowed(rel), `${rel} is the scaffold's or the backlog's`);
+  for (const rel of [".github/scripts/deploy.sh", ".github/workflows/release.yml", "templates/justfile", "src/justfile", "src/roadmap/x.ts"]) assert.ok(!allowed(rel), `${rel} is not`);
+});
+
+test("bin/sweap-setup stack-state runs through the wrapper with CLAUDE_PLUGIN_ROOT unset", () => {
+  const env = { ...process.env };
+  delete env.CLAUDE_PLUGIN_ROOT;
+  const d = shape({ files: [] });
+  const none = spawnSync(BIN, ["stack-state"], { cwd: d, encoding: "utf8", env });
+  assert.equal(none.status, 0, none.stderr);
+  assert.equal(none.stdout, "none\n");
+  put(d, "main.py");
+  const present = spawnSync(BIN, ["stack-state"], { cwd: d, encoding: "utf8", env });
+  assert.equal(present.status, 0, present.stderr);
+  assert.equal(present.stdout, "present (1 file): main.py\n");
+  const nogit = spawnSync(BIN, ["stack-state"], { cwd: tmp("nogit-bin-"), encoding: "utf8", env });
+  assert.equal(nogit.status, 1);
+  assert.equal(nogit.stdout, "unknown (this folder is not a git repository)\n");
+  const bad = spawnSync(BIN, ["stack-state", "--verbose"], { cwd: d, encoding: "utf8", env });
+  assert.equal(bad.status, 64);
+  assert.match(bad.stderr, /sweap-setup stack-state/);
+});
+
+// The prose: where the question is asked, how, and where the rule is repeated.
+const flatText = (s) => s.replace(/\s+/g, " ");
+const RMD = flatText(readFileSync(join(PLUGIN, "commands", "roadmap.md"), "utf8"));
+const ASK_LINE = "No stack yet? It is the owner's call: /sweap:roadmap asks it (unattended, file a direction note). Never pick one yourself.";
+const sentences = (t) => t.split(/(?<=[.:;!?])\s+/);
+
+test("/sweap:roadmap: the order is stated once, at the top of step 1", () => {
+  const decide = RMD.slice(RMD.indexOf("1. **Decide**"), RMD.indexOf("2. **Cross-check**"));
+  assert.ok(decide.startsWith("1. **Decide** — with the human. The order of this command is fixed: decide (the stack, when it is asked, is its last question) → cross-check → reconcile → the toolchain PR (only when the stack was asked) → the plan PR."));
+  assert.match(decide, /Lock the core decisions and draft items \(after the stack question, when there is one: the end of this step\)/);
+});
+
+test("/sweap:roadmap: the stack paragraph is the LAST text of the decide step, asked only on `none`, as one whole-stack question with no house defaults", () => {
+  const decide = RMD.slice(RMD.indexOf("1. **Decide**"), RMD.indexOf("2. **Cross-check**")).trimEnd();
+  const at = decide.indexOf("**The stack comes last.**");
+  assert.ok(at > decide.indexOf("If the milestone is UI-heavy") && at > decide.indexOf("Ask, explicitly, what in this milestone is NOT an agent's to do"), "after every other decide block");
+  const st = decide.slice(at);
+  assert.ok(st.endsWith("Any `unknown (…)` output: stop and report the reason it gives."), "nothing follows the stack paragraph inside step 1");
+  assert.equal(st.match(/\*\*/g).length, 2, "no other bold block inside it, so no later block hides in the paragraph");
+  assert.match(st, /Run `sweap-setup stack-state` \(a plugin command on the Bash PATH\)/);
+  assert.ok(!/CLAUDE_PLUGIN_ROOT[^`]*stack-state/.test(RMD), "never through ${CLAUDE_PLUGIN_ROOT}, which is unset in a model's Bash call");
+  assert.match(st, /On `present \(<n> files\): <paths>` the repo already has a stack: name it in one line from those paths and ask nothing\./);
+  assert.match(st, /On `none`, first look for an open toolchain PR \(`gh pr list --head sweap\/toolchain --state open`\): if there is one, the stack was already answered; name it from that PR's body and ask nothing\./);
+  assert.match(st, /Otherwise the stack is the LAST decide question, asked after every other one and before any item is drafted: ONE `AskUserQuestion` whose options are each a whole stack, covering only the parts this product needs/);
+  assert.match(st, /hosting only if the product is hosted\), with the unit and e2e tools named inside each option, never asked apart\./);
+  assert.match(st, /The recommended option comes first, its reason tied to what this decide phase settled about the product; every option names its trade-off, and the question says, as a fact and not a preference, which options keep `\/sweap:demo` working \(it films through a Playwright e2e package\)\./);
+  assert.match(st, /Each pick says where it came from: the product's need .*what the repo already holds, or the person's own instructions \(a preference they wrote down is theirs: honour it and say so\)\./);
+  assert.match(st, /sweap has no preferred tools: never recommend from habit, and never suggest writing preferences down\./);
+  assert.match(st, /"You pick" is an answer: take the recommendation and say in the toolchain PR that it was delegated\./);
+});
+
+test("/sweap:roadmap: a repo that has a stack is never asked: no sentence about `present` asks or confirms anything", () => {
+  const decide = RMD.slice(RMD.indexOf("1. **Decide**"), RMD.indexOf("2. **Cross-check**"));
+  for (const sn of sentences(decide).filter((x) => /`present/.test(x))) assert.ok(!/AskUserQuestion|confirm|\bask(?! nothing)|question/i.test(sn), sn);
+  assert.equal((decide.match(/AskUserQuestion/g) || []).length, 1, "one AskUserQuestion in step 1, the none branch's");
+  const st = decide.slice(decide.indexOf("**The stack comes last.**"));
+  assert.ok(st.indexOf("AskUserQuestion") > st.indexOf("On `none`"), "and it sits in the none branch");
+});
+
+test("/sweap:roadmap: the critic gets the stack decision, so it never asks again", () => {
+  const cc = RMD.slice(RMD.indexOf("2. **Cross-check**"), RMD.indexOf("3. **Reconcile**"));
+  assert.match(cc, /Its brief carries the stack decision: the stack the human chose \(or "asked; the human delegated: <stack>"\), or "the repo already has one: <paths>", so the critic never asks it again\./);
+  const lens = readFileSync(join(PLUGIN, "skills", "milestone-cross-check", "SKILL.md"), "utf8");
+  assert.match(lens, /^- the stack decision from the decide phase \(what the human chose, that they\n {2}delegated it, or that the repo already has one; lens 11 reads it\),$/m);
+  assert.match(lens, /^11\. \*\*Stack\.\*\* Only when the brief records no stack decision AND `sweap-setup stack-state` prints `none`: flag the stack as a fork; recommend from the product's needs, never from habit\.$/m);
+});
+
+test("/sweap:roadmap: the toolchain lands in its own human-merged PR, after reconcile and before the plan PR, green on real smoke tests", () => {
+  const rec = RMD.slice(RMD.indexOf("3. **Reconcile**"), RMD.indexOf("4. **Merge + clean up**"));
+  assert.match(rec, /\*\*When the stack was asked, the toolchain lands first, in its own PR\*\*, on the branch `sweap\/toolchain` \(a re-run finds it there\), opened after reconcile, since a reconcile answer can still change what the product needs\./);
+  assert.match(rec, /Its body names the chosen stack and where each pick came from\./);
+  assert.match(rec, /the framework's own starter file\(s\) and one real smoke test per recipe it fills, so lint, typecheck, test and e2e go green honestly\. No product feature, and no flag that passes on zero tests \(`--passWithNoTests`, `--pass-with-no-tests`, `passWithNoTests: true`\)\./);
+  assert.match(rec, /Open the plan PR only once it is on main: until then the plan PR's CI runs the stubs and cannot go green\./);
+  assert.match(rec, /It touches `\.github\/`, so a human merges it \(the plan PR still merges without one, step 4\): run `sweap-merge watch <n>`, which checks everything else and then denies with the exact `!` merge line; give the human that line, and once it lands run `sweap-merge watch <n>` again, which sees the merge and cleans up\./);
+  const gate = readFileSync(join(PLUGIN, "hooks", "pre-merge-gate.sh"), "utf8");
+  assert.ok(gate.includes("In a /sweap:handoff or /sweap:unblock walk, and for the toolchain PR of /sweap:roadmap (it has no item), the human is at the prompt"), "the gate's deny hands the ! line over for the toolchain PR too");
+});
+
+test("the ask rule is ONE identical line wherever the agent reads it: justfile, ci.yml, init.md, the stubs WARN, the scaffold TODO", () => {
+  for (const f of [["templates", "justfile"], ["templates", ".github", "workflows", "ci.yml"], ["commands", "init.md"]]) {
+    const lines = readFileSync(join(PLUGIN, ...f), "utf8").split("\n").filter((l) => l.includes("No stack yet?"));
+    assert.equal(lines.length, 1, `${f.join("/")}: exactly one line`);
+    assert.equal(lines[0].replace(/^\s*#?\s*/, ""), ASK_LINE, f.join("/"));
+  }
+  const d = filledProject({ fill: false });
+  const r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.ok(lineOf(r, "stubs").endsWith(ASK_LINE), lineOf(r, "stubs"));
+  const fresh = bareRepo();
+  const out = spawnSync("bash", [SCAFFOLD], { input: JSON.stringify({ cwd: fresh, source: "startup" }), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: fresh } });
+  assert.ok(out.stdout.includes(ASK_LINE), "the SessionStart TODO carries the same line");
+  for (const t of [readFileSync(join(PLUGIN, "commands", "init.md"), "utf8"), readFileSync(join(PLUGIN, "tools", "sweap-setup.mjs"), "utf8"), readFileSync(join(PLUGIN, "hooks", "scaffold.sh"), "utf8")]) assert.ok(!/in practice the first `?\/sweap:roadmap`? plan PR/.test(flatText(t)), "the first PR is no longer the plan PR");
+});
+
+// What the agent reads while planning and choosing names no framework, host,
+// database, UI kit, test runner, package manager or linter, except where sweap's
+// OWN tooling needs one (each exception names its file, the line and why).
+// "axe" is not listed: it names the accessibility scan (an engine used from any
+// stack), and the a11y gates are written in terms of it.
+const BIAS = /\b(React|Next\.js|NextJS|Nuxt|Vue|Svelte|SvelteKit|Angular|SolidJS|Remix|Astro|Express|Fastify|Hono|NestJS|Django|Flask|FastAPI|Rails|Laravel|Spring Boot|Phoenix|TanStack|Vite|Webpack|Expo|Flutter|React Native|Electron|Tauri|Vercel|Netlify|Cloudflare|Fly\.io|Heroku|Railway|AWS|GCP|Azure|Supabase|Firebase|Postgres|PostgreSQL|MySQL|SQLite|MongoDB|Redis|Prisma|Drizzle|Tailwind|shadcn|Radix|MUI|Chakra|Bootstrap|Vitest|vitest|Jest|jest|Mocha|pytest|Playwright|playwright|Cypress|Puppeteer|Selenium|npm|npx|pnpm|Yarn|yarn|Bun|pip|Poetry|cargo|Composer|ESLint|eslint|Biome|biome|Prettier|prettier|Ruff|ruff|mypy|Flake8|Clippy|clippy|gofmt|RuboCop|tsc|Turborepo|turbo|Docker|TypeScript|JavaScript|Python|Rust|Ruby|Kotlin|Golang|setup-node|setup-python)\b/;
+const BIAS_EXCEPTIONS = [
+  // /sweap:demo films only through a Playwright e2e package: the stack question states it as a fact.
+  { file: "commands/roadmap.md", line: "through a Playwright e2e package", term: "Playwright" },
+  // services.up may start a daemon; sweap's own local-services mode drives Docker Desktop.
+  { file: "playbook/agentic-loop-playbook.md", line: "daemon/Docker-based", term: "Docker" },
+  // The UI loop's own screenshot tools (sweap's capture, not the project's e2e runner).
+  { file: "skills/ui-design/SKILL.md", line: "Playwright/webapp-testing tools", term: "Playwright" },
+  { file: "skills/ui-design/SKILL.md", line: "Screenshots at Playwright", term: "Playwright" },
+  // The explain skill's live page: sweap's own screenshots and recordings.
+  { file: "skills/explain/SKILL.md", line: "start a dev server or Playwright only", term: "Playwright" },
+  { file: "skills/explain/SKILL.md", line: "Playwright screenshots of today's behaviour", term: "Playwright" },
+  { file: "skills/explain/SKILL.md", line: "(a Playwright video or trace)", term: "Playwright" },
+];
+test("what the agent reads while planning names no tool, beyond sweap's own commented exceptions", () => {
+  const tmplFiles = execFileSync("find", [".", "-type", "f"], { cwd: join(PLUGIN, "templates"), encoding: "utf8" }).split("\n").filter(Boolean).map((p) => "templates/" + p.replace(/^\.\//, ""));
+  const files = ["commands/roadmap.md", "commands/init.md", "playbook/agentic-loop-playbook.md", "playbook/audit-record.template.md", "skills/milestone-cross-check/SKILL.md", "skills/ui-design/SKILL.md", "skills/explain/SKILL.md", ...tmplFiles];
+  const hits = [];
+  const used = new Set();
+  for (const f of files) {
+    readFileSync(join(PLUGIN, f), "utf8").split("\n").forEach((l, i) => {
+      for (const m of l.matchAll(new RegExp(BIAS.source, "g"))) {
+        const ex = BIAS_EXCEPTIONS.findIndex((e) => e.file === f && l.includes(e.line) && e.term === m[1]);
+        if (ex >= 0) used.add(ex); else hits.push(`${f}:${i + 1}: ${m[1]}: ${l.trim()}`);
+      }
+    });
+  }
+  assert.deepEqual(hits, []);
+  assert.equal(used.size, BIAS_EXCEPTIONS.length, "every exception is still needed (a stale one would hide a future hit)");
 });

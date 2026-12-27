@@ -5,6 +5,7 @@ name: CI
 # rest of the pipeline reads — keep them stable. Every step marked
 # "<fill in for your stack>" is stack-specific and must be completed before
 # this workflow will pass.
+# No stack yet? It is the owner's call: /sweap:roadmap asks it (unattended, file a direction note). Never pick one yourself.
 
 on:
   pull_request:
@@ -128,8 +129,7 @@ jobs:
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
       - name: Set up toolchain
         run: |
-          # <fill in for your stack>: install your language runtime + deps,
-          # e.g. actions/setup-node + `npm ci`, actions/setup-python + `pip install -r requirements.txt`.
+          # <fill in for your stack>: install your language runtime + deps.
           echo "TODO: install toolchain for your stack" && exit 1
       - run: just lint
       - if: always()
@@ -200,7 +200,7 @@ jobs:
           echo "TODO: install toolchain for your stack" && exit 1
       - name: Install e2e prerequisites
         run: |
-          # <fill in for your stack>: e.g. `npx playwright install --with-deps chromium`
+          # <fill in for your stack>: whatever your e2e tool needs installed (a browser, a driver)
           echo "TODO: install e2e prerequisites for your stack" && exit 1
       - run: just e2e
       - if: always()

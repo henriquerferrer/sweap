@@ -15,6 +15,11 @@
 //                                   re-runs it from there). Exit 0 on PASS /
 //                                   N/A / DEFERRED / WAIVED, 1 on a FAIL, 2 on an
 //                                   UNKNOWN with no FAIL. Bad usage exits 64.
+//   sweap-setup stack-state         does this repo have a stack yet? One line:
+//                                   `none` or `present (<n> files): <paths>`, exit 0;
+//                                   `unknown (<why>)`, exit 1, outside a git
+//                                   repo. /sweap:roadmap asks the stack only on
+//                                   `none` (see stackState below).
 //
 // WHY THIS EXISTS. /sweap:init used to end in a prose checklist. Measured over
 // four observed inits: two skipped the allowlist, one of the two applicable
@@ -695,12 +700,12 @@ export function runCheck({ cwd = process.cwd(), offline = false, gh = makeGh(), 
   if (jstubs.length) stubParts.push(`${justfile} recipe(s) ${jstubs.join(", ")} still \`exit 1\` on the template stub`);
   if (cstubs.length) stubParts.push(`${ciFile} still has template stubs on line(s) ${cstubs.join(", ")}`);
   const fakes = placeholderRecipes(jtext);
-  // A WARN, never a FAIL (0.61.0). A stub still `exit 1`s, so the first PR (in
-  // practice the first /sweap:roadmap plan PR, whose CI runs lint, typecheck and
-  // test) cannot merge until the recipes are filled: it enforces itself. As a FAIL
+  // A WARN, never a FAIL (0.61.0). A stub still `exit 1`s, so no PR (CI runs
+  // lint, typecheck and test on every one) can merge until the recipes are
+  // filled, in a new repo by /sweap:roadmap's toolchain PR: it enforces itself. As a FAIL
   // it made a new project's first run unstartable (the kickoff hook refuses on
   // any FAIL) while its own text said a project with no code keeps the stub.
-  if (stubParts.length) facts.push({ fact: "stubs", state: "WARN", text: `${stubParts.join("; ")}. The gate recipe fails on purpose, so the first PR (in practice the first /sweap:roadmap plan PR) cannot merge until the recipes are filled for this project's stack.` });
+  if (stubParts.length) facts.push({ fact: "stubs", state: "WARN", text: `${stubParts.join("; ")}. The gate recipe fails on purpose, so no PR can merge until the recipes are filled for this project's stack (in a new repo, /sweap:roadmap's toolchain PR fills them). No stack yet? It is the owner's call: /sweap:roadmap asks it (unattended, file a direction note). Never pick one yourself.` });
   else if (fakes.length) facts.push({ fact: "stubs", state: "WARN", text: `${justfile} recipe(s) ${fakes.join(", ")} only echo or do nothing, so \`just ${fakes[0]}\` runs nothing real and CI's gate passes without checking anything. Put the stack's real command there.` });
   else facts.push({ fact: "stubs", state: "PASS", text: "no unfilled template stub in the justfile or the CI workflow." });
 
@@ -776,11 +781,136 @@ export function runGithub({ cwd = process.cwd(), gh = makeGh() } = {}) {
   return { lines, exit, facts: all };
 }
 
+// --- stack-state -------------------------------------------------------------------
+//
+// Does this repo have a stack yet? /sweap:roadmap asks the stack (language and
+// framework, package manager and repo shape, lint and format, hosting when the
+// product needs it) as its LAST decide question only when the answer is `none`,
+// and never asks a repo that already has one ("read before you ask").
+//
+// The rule is POSITIVE evidence. A repo reads `present` only when some file git
+// lists (`git ls-files -co --exclude-standard`: tracked or untracked, never
+// ignored) is real stack evidence:
+//   - a known manifest, lockfile or build file, by name (STACK_MANIFESTS), or
+//   - a file with a source-code extension, web formats included (STACK_SOURCE).
+// Evidence counts anywhere, docs/ included: a Pages site in docs/ is a stack.
+// Not evidence, ever:
+//   - a file the scaffold installs, at the path it installs it: every file under
+//     templates/ (scaffold.sh step 5) and every managed file (`scaffold.sh
+//     --managed-list`, step 3b), derived from the scaffold, never copied;
+//   - the backlog (backlog.file and backlog.dir from CLAUDE.md's sweap config);
+//   - any path with a segment that starts with a dot: .claude/ (Claude Code's own
+//     folder, its worktrees included), .github/ (CI plumbing and repo metadata),
+//     .idea/, .vscode/, .superpowers/ and every other tool's folder, and dotfiles.
+// Everything else that is not evidence is clutter and reads `none`: .DS_Store,
+// prose, images, community files, editor settings, YAML and JSON config.
+//
+// Why lean to `none`: a false `none` costs one extra question the person can
+// answer with "it is already X"; a false `present` silently skips the question
+// and an agent picks the stack itself, the outcome this exists to prevent.
+// Measured shapes (an empty scaffold, a scaffold plus README and LICENSE, a
+// shell-only plugin, an Xcode app, a polyglot monorepo with no root manifest,
+// uncommitted code, Go and JS repos) all read right; a manifest-at-the-root rule
+// misread four of them.
+//
+// `present` prints the evidence (manifests first, up to five paths) so the agent
+// can always name the stack from real files. Outside a git repository the answer
+// is `unknown (<why>)`, exit 1, never `none`.
+
+const STACK_MANIFESTS = new Set([
+  // JavaScript / TypeScript
+  "package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+  "deno.json", "deno.jsonc", "deno.lock", "tsconfig.json", "jsconfig.json",
+  // Python
+  "pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock", "environment.yml",
+  // Go, Rust, Ruby, PHP, Elixir, Erlang, Dart, Swift
+  "go.mod", "go.sum", "go.work", "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock", "composer.json", "composer.lock",
+  "mix.exs", "mix.lock", "rebar.config", "pubspec.yaml", "pubspec.lock", "Package.swift", "Podfile", "Cartfile",
+  // JVM
+  "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew", "build.sbt", "project.clj", "deps.edn",
+  // C / C++ / Zig / others
+  "CMakeLists.txt", "Makefile", "makefile", "GNUmakefile", "meson.build", "build.zig", "stack.yaml", "dune-project", "Project.toml",
+  "WORKSPACE", "MODULE.bazel", "BUILD.bazel",
+  // containers
+  "Dockerfile", "Containerfile",
+]);
+const STACK_MANIFEST_PATTERNS = [/^requirements.*\.txt$/, /\.(csproj|fsproj|vbproj|vcxproj|sln|gemspec|cabal)$/, /^Dockerfile\./];
+const STACK_SOURCE = new Set([
+  "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro", "html", "htm", "css", "scss", "sass", "less",
+  "liquid", "njk", "hbs", "ejs", "erb",
+  "py", "pyi", "rb", "go", "rs", "java", "kt", "kts", "scala", "groovy", "clj", "cljs", "cljc", "swift", "m", "mm",
+  "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cs", "fs", "vb", "php", "ex", "exs", "erl", "hrl", "dart", "lua",
+  "pl", "pm", "r", "jl", "hs", "ml", "mli", "elm", "zig", "nim", "cr", "sol", "sh", "bash", "zsh", "fish", "ps1",
+]);
+const STACK_XCODE = /\.(xcodeproj|xcworkspace)\//;
+
+// Is this path stack evidence? (Exclusions are applied before this.)
+export function stackEvidence(rel) {
+  if (rel.split("/").some((seg) => seg.startsWith("."))) return false;
+  const base = rel.slice(rel.lastIndexOf("/") + 1);
+  if (STACK_MANIFESTS.has(base) || STACK_MANIFEST_PATTERNS.some((re) => re.test(base)) || STACK_XCODE.test(rel)) return true;
+  const dot = base.lastIndexOf(".");
+  return dot > 0 && STACK_SOURCE.has(base.slice(dot + 1).toLowerCase());
+}
+const isManifest = (rel) => { const b = rel.slice(rel.lastIndexOf("/") + 1); return STACK_MANIFESTS.has(b) || STACK_MANIFEST_PATTERNS.some((re) => re.test(b)) || STACK_XCODE.test(rel); };
+
+function templateFiles(dir, prefix = "") {
+  const out = [];
+  for (const e of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${e.name}` : e.name;
+    if (e.isDirectory()) out.push(...templateFiles(dir, rel));
+    else out.push(rel);
+  }
+  return out;
+}
+
+// The predicate "is this path the scaffold's or the backlog's?" for one project:
+// such a path is never evidence, whatever its name.
+export function stackAllowlist(projectDir, root = PLUGIN_ROOT) {
+  const exact = new Set([".gitignore", ".claude/settings.json", ...templateFiles(join(root, "templates"))]);
+  for (const l of scaffold(root, ["--managed-list", projectDir]).toString("utf8").split("\n")) {
+    const dest = l.split("\t")[1];
+    if (dest) exact.add(dest);
+  }
+  if (exact.has(".github/workflows/ci.yml")) exact.add(".github/workflows/ci.yaml");
+  const cfg = parseSweapConfig(readText(join(projectDir, "CLAUDE.md")));
+  const backlogFile = cfg.values.get("backlog.file") || "ROADMAP.md";
+  const backlogDir = (cfg.values.get("backlog.dir") || "roadmap/").replace(/^\.\//, "").replace(/\/?$/, "/");
+  exact.add(backlogFile);
+  return (rel) => exact.has(rel)
+    || /^\.?justfile$/i.test(rel)
+    || (backlogDir !== "/" && rel.startsWith(backlogDir));
+}
+
+export function stackState({ cwd = process.cwd(), root = PLUGIN_ROOT } = {}) {
+  const proj = projectDirOf(cwd);
+  if (!proj) return { state: "unknown", files: [], line: "unknown (this folder is not a git repository)", exit: 1 };
+  let listed, excluded;
+  try {
+    // A big repo lists more than execFileSync's 1 MB default buffer.
+    listed = execFileSync("git", ["-C", proj, "ls-files", "-z", "-c", "-o", "--exclude-standard"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+  } catch { return { state: "unknown", files: [], line: "unknown (git ls-files failed here)", exit: 1 }; }
+  try { excluded = stackAllowlist(proj, root); } catch { return { state: "unknown", files: [], line: "unknown (could not read the scaffold's file list from the plugin)", exit: 1 }; }
+  // A conflicted path is listed once per stage: count each path once.
+  const files = [...new Set(listed.split("\0").filter(Boolean))].filter((f) => !excluded(f) && stackEvidence(f));
+  if (!files.length) return { state: "none", files, line: "none", exit: 0 };
+  const shown = [...files].sort((x, y) => (isManifest(y) - isManifest(x)) || (x.split("/").length - y.split("/").length) || (x < y ? -1 : x > y ? 1 : 0)).slice(0, 5);
+  const more = files.length > shown.length ? ", …" : "";
+  return { state: "present", files, line: `present (${files.length} file${files.length === 1 ? "" : "s"}): ${shown.join(", ")}${more}`, exit: 0 };
+}
+
+export function runStackState({ cwd = process.cwd(), root = PLUGIN_ROOT } = {}) {
+  const r = stackState({ cwd, root });
+  return { lines: [r.line], exit: r.exit, state: r.state, files: r.files };
+}
+
 const USAGE = `usage: sweap-setup check [--offline]
        sweap-setup github
-check   one line per setup fact (PASS/FAIL/WARN/UNKNOWN/WAIVED/N/A); exit 1 on any FAIL, else 0
-github  require the audit-gate check where GitHub allows it, and record the outcome;
-        exit 0 PASS/N/A/DEFERRED/WAIVED, 1 a FAIL, 2 an UNKNOWN (no FAIL)
+       sweap-setup stack-state
+check        one line per setup fact (PASS/FAIL/WARN/UNKNOWN/WAIVED/N/A); exit 1 on any FAIL, else 0
+github       require the audit-gate check where GitHub allows it, and record the outcome;
+             exit 0 PASS/N/A/DEFERRED/WAIVED, 1 a FAIL, 2 an UNKNOWN (no FAIL)
+stack-state  \`none\` or \`present (<n> files): <evidence paths>\`, exit 0; \`unknown (<why>)\`, exit 1 (not a git repo)
 bad usage exits 64
 `;
 
@@ -790,6 +920,7 @@ if (isMain) {
   let r;
   if (cmd === "check" && rest.every((a) => a === "--offline")) r = runCheck({ offline: rest.includes("--offline") });
   else if (cmd === "github" && rest.length === 0) r = runGithub({});
+  else if (cmd === "stack-state" && rest.length === 0) r = runStackState({});
   else if (cmd === "-h" || cmd === "--help") { process.stdout.write(USAGE); process.exit(0); }
   else { process.stderr.write(USAGE); process.exit(64); }
   process.stdout.write(r.lines.join("\n") + "\n");
