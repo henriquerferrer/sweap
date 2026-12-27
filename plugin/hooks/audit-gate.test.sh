@@ -1524,5 +1524,32 @@ scan_src="$(sed -n "/^ITEM_SCAN_AWK='/,/^}'/p" "$GATE")"
 RC="$(printf '%s\n' "$scan_src" | grep -cE '(gsub|sub)\(/\[[^]/]*(\\\[|\\\]|\\047)' || true)"; OUT="$scan_src"
 check "T94: no bracket expression strips [ ] or \\047 in the item scan" 0
 
+# T95: a record's counts never reach shell arithmetic unless they are all digits.
+# Bash arithmetic evaluates a variable's text as an expression, including a
+# command substitution inside an array subscript, and `set -u` does not stop a
+# built-in array. `confirmed:` failed its digit check but was still summed with
+# each axis's confirmed count, so a record with any axis ran the command. Every
+# count key is tried, on the primary and on the axis.
+for key in confirmed refuted raw ui.confirmed ui.refuted ui.raw defects; do
+  R="$(new_repo "t95-$key")"; base="$(head_sha "$R")"
+  mk_item "$R" F1.1 'done'; commit_all "$R"
+  mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+  add_axis "$R" F1 ui 0 0 0
+  MARK="$R/../t95-$key.pwned"; rm -f "$MARK"
+  python3 - "$R/roadmap/audits/F1.md" "$key" "BASH_VERSINFO[\$(touch $MARK)]" <<'PYEOF2'
+import sys,re
+p,k,v=sys.argv[1:4]; s=open(p).read()
+pat=re.compile('^'+re.escape(k)+r':.*$', re.M)
+s=pat.sub(lambda m: k+': '+v, s, count=1) if pat.search(s) else s.replace('\n---', '\n'+k+': '+v+'\n---', 1)
+open(p,'w').write(s)
+PYEOF2
+  grep -q "^$key: BASH_VERSINFO" "$R/roadmap/audits/F1.md" || { echo "T95 setup: $key not planted"; fail=$((fail+1)); }
+  commit_all "$R" rec
+  run_gate "$R" --check
+  check "T95: hostile $key => invalid" 1
+  RC=0; [ -e "$MARK" ] && RC=1; OUT=""
+  check "T95: hostile $key runs no command" 0
+done
+
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]

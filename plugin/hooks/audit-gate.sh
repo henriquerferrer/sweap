@@ -638,7 +638,10 @@ DONE_ITEMS_EOF
   # this does NOT bump sweap_format. Adding an optional key that invalidates
   # nothing is the kind of change the version exists to make unnecessary.
   local axes ax axkey axraw axref axconf k2 total_confirmed
-  total_confirmed="$confirmed"
+  # Only digits may ever reach $(( )): bash arithmetic evaluates a variable's text
+  # as an expression, so `confirmed: BASH_VERSINFO[$(cmd)]` would run cmd. The
+  # digit check above only records the failure, so a bad count sums as 0 here.
+  case "$confirmed" in ""|*[!0-9]*) total_confirmed=0 ;; *) total_confirmed="$confirmed" ;; esac
   axes="$(fm_get "$rec" axes | tr -d '[]' | tr ',' ' ')"
   for ax in $axes; do
     # Axis names are restricted so an axis can never inject regex into the key
