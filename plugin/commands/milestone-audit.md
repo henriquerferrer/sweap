@@ -16,6 +16,8 @@ the record they land in does not parse. In order:
 3. Write `<backlog.dir>audits/<milestone>.md` **from the Workflow's returned
    `record` field** — it is the format template already filled in from the run's
    own data. Fill its `<FILL:...>` markers; do not compose the record yourself.
+   When the milestone owes the UI axis (below), add the delegate's
+   `ui-fragment.md` to it, or write `ui.skipped: <reason>`.
 4. Run `bash "$([ -f .github/scripts/audit-gate.sh ] && echo .github/scripts/audit-gate.sh || echo "${CLAUDE_PLUGIN_ROOT}/hooks/audit-gate.sh")" --check` and fix any
    `FAIL:` line before opening the PR. (Run it from the repo root on the merged
    default branch. A `DEFERRED:` line for the milestone you are auditing means
@@ -60,6 +62,22 @@ entirely for that run. The Workflow is finder → one adversarial refuter per
 finding → a sandboxed run for whatever reading did not settle (the refuter
 scores, the pipeline cuts — see below).
 It never triages — it returns the confirmed findings, sorted by severity.
+When an item of the milestone carries `review-dimensions: ui` **and no earlier
+record has a filled trial line** (`grep -h '^Trial lens a11y:'
+<backlog.dir>audits/*.md | grep -v '<FILL'` prints nothing), also pass
+`trial_lenses: ["a11y"]`. The trial runs ONCE: one filled line is its result,
+and whether the lens joins `audit.lenses` for good is the owner's call from it.
+It is a launch arg, not an `audit.lenses` entry, because that key is persistent
+per-project config (it would run at every milestone) and its lenses are drafted
+by a model from the name, while the trial needs one fixed prompt. It is a
+TRIAL code-audit lens that reads UI source for
+focus, announcement and keyboard defects, run beside the UI axis to learn
+whether it finds what the UI audit's accessibility lenses find. Its findings
+are triaged like any other (one defect both axes found is one block, collapsed
+with `defects:`). Fill the record's `Trial lens a11y:` line with the overlap:
+its findings, how many the UI axis also found, and how many UI-axis
+accessibility or interaction findings it missed. Nothing relies on it until the
+owner has read that line.
 
 Its finders and refuters are **mechanically read-only**: they run as the
 `audit-reader` agent (`Read`, `Grep`, `Glob` — no `Write`, no `Edit`, no
@@ -178,12 +196,35 @@ The markers a machine could not fill:
 - one `disposition:` per finding block — `fix_pr #NN` | `followup <id>` |
   `blocked <id>`, matching the bucket you triaged it into above.
 
-If this milestone also had a **Tier-2 UI audit**, that is a second axis on this
-same record, not a second record: add `axes: [ui]` plus the seven `ui.*` keys
-(its own raw/refuted/confirmed, lens set, workflow_run, journal_sha256) and give
-its survivors their own disposition blocks. Never fold its stats into the code
-audit's counts. Its critics are anonymized, so record the lens set that ran and
-do not attribute a lens to an individual UI finding.
+**The UI axis.** When an item of this milestone carries
+`review-dimensions: ui`, the milestone owes a Tier-2 UI audit (the `ui-design`
+skill §8) on this same record, and audit-gate refuses a new record that carries
+neither `axes: [ui]` nor `ui.skipped: <reason>`. Launch it when the Workflow
+returns, and triage the code findings while it runs:
+
+<!-- ui-audit-brief -->
+**One delegate.** Hand the whole UI audit to ONE background agent, never critic
+by critic from the session, with this brief: "UI-audit milestone <M> at <sha>
+by the ui-design skill §8. Capture in a nested agent of your own, into
+`~/.local/state/sweap/<repo>/ui-audits/<M>-<sha7>/` (reuse what a relaunch finds
+there), with an action/focus log beside the screenshots. Visual lenses only on
+the screens <M> changed; the accessibility and interaction lenses read source
+and that log; no axe pass. Triage by the harm bar. Check once only the findings
+that would become items (by running them when the claim is behavioural and a
+prover can, else one read-only ui-critic seat); parked findings go unchecked.
+Write the record's UI fragment to `ui-fragment.md` in that directory and return
+its path." Merge the fragment's frontmatter lines into the record's and append
+its blocks; never retype it.
+<!-- /ui-audit-brief -->
+
+Its fragment is `axes: [ui]`, the seven `ui.*` keys and one block per
+confirmed UI finding with a proposed bucket: add the keys to the frontmatter
+(merge `ui` into an existing `axes:`), append the blocks, and give each its
+disposition by the same three buckets. Never fold its stats into the code
+audit's counts, and never attribute a lens to one UI finding (its critics are
+anonymized). When it cannot run (no app on this host, a screen this host
+cannot drive, the only ui item changes a lint rule), write
+`ui.skipped: <reason>` instead and say so in the summary.
 
 The Workflow emits one block per confirmed finding because it cannot tell
 convergence from independence. If several lenses turned out to be reporting the

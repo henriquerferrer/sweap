@@ -96,6 +96,15 @@ did before — which is why it did NOT bump `sweap_format`. An optional key that
 invalidates nothing is precisely the change the version exists to make
 unnecessary.
 
+**The UI axis is owed when a member item carries `review-dimensions: ui`**
+(since 0.61.0). A record not yet on the default branch must then declare
+`axes: [ui]` with its keys, or carry `ui.skipped: <reason>` (a real reason,
+not empty, not the `<reason>` placeholder: "the only ui item changes a lint
+rule", "this host cannot drive the mobile screens"). The gate decides "not yet
+on the default branch" from git (the record's path is absent at
+`SWEAP_MAIN_REF`), so records merged before the rule are never judged by it.
+Follow-ups of other milestones are not members and do not trigger it.
+
 Note the UI audit's critics are deliberately anonymized, so its findings carry
 no lens attribution. `ui.lenses` names the lens SET that ran, not which lens
 produced which finding; do not invent per-finding attribution for a UI axis.

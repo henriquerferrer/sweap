@@ -119,7 +119,16 @@ poll it. When it returns, the session records the run (below), runs
 cause if it can (a red default branch: rerun its failed job once) and
 relaunches the workflow FRESH with the same args — the frontier is live, so
 merged items are not picked again, and the Resume stage must run live to see
-what the stop left behind.
+what the stop left behind. **A launch is refused while setup has a FAIL:** a
+PreToolUse hook (`hooks/run-kickoff-check.sh`) runs `sweap-setup check
+--offline` on every Workflow launch of the run (by name, script path or inline
+script, and a typed `/sweap:run` too) and denies it with the FAIL lines as the
+reason. Fix the `[agent]` lines and launch again; an `[owner]` line is the
+owner's (or a `setup.waive:` they chose). A relaunch after a stop is a fresh
+launch and is checked too, but once a milestone has started its relaunch is
+refused only on an `[agent]` line: an `[owner]` line becomes a warning to the
+human, so a release that adds an owner-only fact cannot strand a milestone
+mid-run.
 
 **Discovered work.** Anything you notice that is not the item: file it and go
 back. `sweap-note discovered "<title>" gap|direction "<item id or PR #n>"
@@ -1737,19 +1746,31 @@ door. The doctrine:
 
 ### UI audit
 
-**UI audit (UI-heavy milestones).** When a completed milestone carries
-product-visible UI, run a **UI audit** at the boundary alongside the code audit,
-per the ui-design skill. It borrows this workflow's finder→refute shape but with
-UI lenses (visual distinctiveness, hierarchy/density, interaction & state
-coverage, design-system consistency, a11y): **independent, anonymized critics**
-(an ensemble, never a consensus-seeking debate), **comparative/pairwise** judging
-against the committed internal exemplar first and Mobbin references second
-(when available), and **independent refutation, majority-survives** (the UI
-axis keeps its own majority of critics; the code workflow above moved to one
-seat plus the prover in 0.52.0). Confirmed
-findings triage into the same three buckets and auto-fold into the next
-`/sweap:milestone` run — aesthetic findings as ratchet/roadmap items, a11y findings with
-gate weight.
+**UI audit (UI-heavy milestones).** When an item of a completed milestone
+carries `review-dimensions: ui` (the one trigger), `/sweap:milestone-audit`
+runs a **UI audit** beside the code audit, by the ui-design skill §8:
+independent, anonymized critics (an ensemble, never a debate); visual lenses
+only on the screens the milestone changed, judged against the committed
+internal exemplar first and Mobbin second; accessibility and interaction lenses
+from source and the capture's action/focus log; triage by the harm bar; one
+check only for a finding that would become an item. The record carries the
+`ui` axis or `ui.skipped: <reason>`, and audit-gate refuses a new record that
+says neither.
+
+<!-- ui-audit-brief -->
+**One delegate.** Hand the whole UI audit to ONE background agent, never critic
+by critic from the session, with this brief: "UI-audit milestone <M> at <sha>
+by the ui-design skill §8. Capture in a nested agent of your own, into
+`~/.local/state/sweap/<repo>/ui-audits/<M>-<sha7>/` (reuse what a relaunch finds
+there), with an action/focus log beside the screenshots. Visual lenses only on
+the screens <M> changed; the accessibility and interaction lenses read source
+and that log; no axe pass. Triage by the harm bar. Check once only the findings
+that would become items (by running them when the claim is behavioural and a
+prover can, else one read-only ui-critic seat); parked findings go unchecked.
+Write the record's UI fragment to `ui-fragment.md` in that directory and return
+its path." Merge the fragment's frontmatter lines into the record's and append
+its blocks; never retype it.
+<!-- /ui-audit-brief -->
 
 A UI audit is a SECOND AXIS on the same milestone record, not a second record.
 It is its own run with its own lens set, stats and journal, so it lands in the
@@ -1823,7 +1844,7 @@ in-flight branch at width 1 too, and a Free-plan repo never reports BEHIND.
 | `sweap-merge watch <n>` (`sweap-merge status`) | Background merge driver for one PR: waits on the base branch's expected checks pinned to the head, runs the merge gate, merges, runs the post-merge hooks; exits with one terminal word. Run via Bash `run_in_background: true`; Monitor optional. A bare command because the plugin's `bin/` is on the Bash tool's PATH — `$CLAUDE_PLUGIN_ROOT` is unset in a model-issued Bash call. Allowlisted as `Bash(sweap-merge:*)` by the scaffold | Claude (the session that owns the PR) |
 | `/sweap:product-check` (and `sweap:product-check-workflow`) | The whole product from its users' roles, for what no per-screen or per-PR check sees: a code task walkthrough, a navigation-structure review and, when the e2e harness gives a throwaway local copy, a live task test, verified, merged and compared with the last check. Runs unattended at every milestone end (launched by `/sweap:milestone-audit` after the audit workflow); files one note per problem (harm-class gaps, everything else as `review: required` direction notes). `sweap-product-check land` lands the report after the audit record | The milestone goal, unattended; or the user, by hand |
 | `/sweap:unblock <id>` | Walks one `[blocked]` question with the human — prepares the fork, never answers it — then closes it through a gated PR (`todo` + authored spec, or `done`) | User runs; interactive only |
-| `sweap:run` (workflow) | The per-item loop held in a script: frontier before every item (`sweap-frontier`), one fresh implementer per item, the `merge-watcher` agent for the CI wait, a fresh fixer per red; strictly serial; `{ids, milestone}` scope it to the kickoff's batch and then one milestone. Pauses at a 5-hour limit (twice per run, interactive subscription session only), stops at a weekly wall, a dead agent or a red base; a relaunch is a fresh launch with the same args (the frontier is live) | The run session, from the goal's driver sentence; a human only pastes the goal |
+| `sweap:run` (workflow) | The per-item loop held in a script: frontier before every item (`sweap-frontier`), one fresh implementer per item, the `merge-watcher` agent for the CI wait, a fresh fixer per red; strictly serial; `{ids, milestone}` scope it to the kickoff's batch and then one milestone. Pauses at a 5-hour limit (twice per run, interactive subscription session only), stops at a weekly wall, a dead agent or a red base; a relaunch is a fresh launch with the same args (the frontier is live); a launch is refused while `sweap-setup check --offline` has a FAIL (the relaunch of a started milestone only on an `[agent]` FAIL) | The run session, from the goal's driver sentence; a human only pastes the goal |
 | `sweap-fleet` | Can the self-hosted runner fleet run this repo's CI: the label sets CI targets (from the newest run of each workflow) against the runners online, plus runner versions retiring within a week. Read-only JSON. The run's Resume stage, the `merge-watcher` and `/sweap:milestone` all ask it, so a dead fleet stops a run instead of queueing a PR per item | Claude (any stage), or the user |
 | `sweap-setup check [--offline]` / `sweap-setup github` | The setup facts as code: `check` prints one line per fact (PASS/FAIL/WARN/UNKNOWN/WAIVED/N/A, each FAIL tagged `[agent]` or `[owner]`, exit 1 only on a FAIL); `github` makes `audit-gate` a required check pinned to the Actions app where GitHub allows it, and records the outcome; the SessionStart scaffold re-runs it detached until it is set. `/sweap:init` runs both and loops on `[agent]` FAILs | Claude (`/sweap:init`), or the user |
 

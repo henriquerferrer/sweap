@@ -439,11 +439,12 @@ test("check --offline on a filled-in project scaffolded from the real templates:
   assert.match(r.lines.at(-1), /^sweap-setup check --offline: \d+ PASS, 0 FAIL/);
 });
 
-test("check on a freshly scaffolded, unfilled project: the justfile and ci.yml stubs FAIL [agent], the defaults pass verify", () => {
+test("check on a freshly scaffolded, unfilled project: the justfile and ci.yml stubs WARN (they enforce themselves), the defaults pass verify", () => {
   const d = filledProject({ fill: false });
   const r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
-  assert.equal(r.exit, 1);
-  assert.match(lineOf(r, "stubs"), /^FAIL\s+stubs \[agent\]: justfile recipe\(s\) lint, typecheck, test, e2e still `exit 1`.*ci\.yml still has template stubs/);
+  assert.match(lineOf(r, "stubs"), /^WARN\s+stubs: justfile recipe\(s\) lint, typecheck, test, e2e still `exit 1`.*ci\.yml still has template stubs/);
+  assert.match(lineOf(r, "stubs"), /The gate recipe fails on purpose, so the first PR \(in practice the first \/sweap:roadmap plan PR\) cannot merge until the recipes are filled for this project's stack\./);
+  assert.ok(!r.lines.some((l) => /^FAIL\s+stubs/.test(l)), "never a FAIL: a new project's first run must be able to start");
   assert.equal(stateOf(r, "verify"), "PASS", "the template now ships just typecheck / just lint / just ci-local");
 });
 
@@ -836,8 +837,6 @@ test("check: the loop terminates — every [agent] FAIL fixture is cleared by th
     ["ci-scripts", (d) => rmSync(join(d, ".github", "scripts", "ci-summary.sh")), init, /Run \/sweap:init/],
     ["verify", (d) => { const p = join(d, "CLAUDE.md"); writeFileSync(p, readFileSync(p, "utf8").replace("verify.lint:      just lint", "verify.lint:      <your lint cmd>")); },
       (d) => { const p = join(d, "CLAUDE.md"); writeFileSync(p, readFileSync(p, "utf8").replace("<your lint cmd>", "just lint")); }, /template defaults are/],
-    ["stubs", (d) => { const p = join(d, "justfile"); writeFileSync(p, readFileSync(p, "utf8").replace("pnpm exec eslint .", 'echo "lint: <fill in for your stack>" && exit 1')); },
-      (d) => { const p = join(d, "justfile"); writeFileSync(p, readFileSync(p, "utf8").replace('echo "lint: <fill in for your stack>" && exit 1', "cargo clippy -- -D warnings")); }, /Fill them in/],
   ];
   for (const [fact, breakIt, fix, names] of cases) {
     const d = filledProject({ commit: false });

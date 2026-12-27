@@ -20,6 +20,6 @@ The same goes for screenshots, recordings, logs and transcripts pasted into docs
 
 ### The guard
 
-`scripts/no-private-names.sh` runs before every Bash call (see `.claude/settings.json`). It denies a `git push` or a writing `gh` call (`gh pr`, `gh issue`, `gh api`, `gh release`) when the pushed diffs, the commit messages, the command line or a `--body-file` matches a name. The names live outside the repo, one extended regex per line, in `~/.config/sweap/private-names` (override with `SWEAP_PRIVATE_NAMES`). If that file is missing or empty, the guard denies everything it checks.
+`scripts/no-private-names.sh` runs before every Bash call (see `.claude/settings.json`). It denies a `git push` or a writing `gh` call (`gh pr`, `gh issue`, `gh api`, `gh release`) when the pushed diffs, the commit messages, the command line or a `--body-file` matches a name. The names live outside the repo, one extended regex per line, in `~/.config/sweap/private-names` (override with `SWEAP_PRIVATE_NAMES`). If that file is missing or empty, the guard denies everything it checks. One call is never checked: a lone read-only `gh api` (one command, one endpoint, only the flags `-H`, `--jq`, `-q`, `--cache`, `--hostname`, `--paginate`, `-i`, and `-X GET` / `--method GET`), because a GET publishes nothing.
 
 When it denies, reword the text to the generic form and retry. Never bypass it, and never add the names to the repo to "fix" it. The guard only catches names on its list, so you still have to check text yourself.

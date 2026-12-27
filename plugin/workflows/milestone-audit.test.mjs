@@ -762,11 +762,13 @@ test("the record carries the score per block and the removed findings after the 
 // The extracted blocks above are pure; this is the wiring between them. A stub
 // agent() answers each stage by label, parallel() and pipeline() clone what
 // crosses them (as the runtime does), and the record that falls out is read.
-const runWorkflow = async ({ findings, seats, proofs, range }) => {
+const runWorkflow = async ({ findings, seats, proofs, range, args = { milestone: "F1" } }) => {
   const SHA = (c) => c.repeat(40);
   const provePrompts = {};
+  const labels = [];
   const answer = async (prompt, opts) => {
     const l = opts.label;
+    labels.push(l);
     if (l === "scope") return { milestone: "F1", range: range ?? `${SHA("a")}..${SHA("b")}`, summary: "s" };
     if (l === "lens-config") return { mode: "default", lenses: [] };
     if (l === "find:correctness") return { findings };
@@ -788,8 +790,8 @@ const runWorkflow = async ({ findings, seats, proofs, range }) => {
   const body = SRC.replace("export const meta", "const meta");
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const fn = new AsyncFunction("args", "agent", "parallel", "pipeline", "phase", "log", body);
-  const out = await fn({ milestone: "F1" }, answer, parallel, pipeline, () => {}, (m) => logs.push(m));
-  return { out, logs, provePrompts };
+  const out = await fn(args, answer, parallel, pipeline, () => {}, (m) => logs.push(m));
+  return { out, logs, provePrompts, labels };
 };
 
 test("end to end: one seat, escalation, severity proving and the Refuted section", async () => {
@@ -948,4 +950,39 @@ test("a record whose agent-written text starts lines with ### or disposition: st
       rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+// --- the trial a11y lens (0.61.0) ----------------------------------------------
+const trialSrc = SRC.match(/\/\/ TRIAL-START\n([\s\S]*?)\/\/ TRIAL-END/);
+const { trialLenses, TRIAL_LENSES } = new Function(`${trialSrc[1]}; return { trialLenses, TRIAL_LENSES };`)();
+
+test("trialLenses: only a named, known trial runs; a project lens with its key wins", () => {
+  const defaults = [{ key: "correctness" }];
+  assert.deepEqual(trialLenses(undefined, defaults), [], "nothing asked, nothing runs");
+  assert.deepEqual(trialLenses(["a11y"], defaults).map((l) => l.key), ["a11y"]);
+  assert.deepEqual(trialLenses("a11y", defaults).map((l) => l.key), ["a11y"], "a bare string is one name");
+  assert.deepEqual(trialLenses(["A11Y ", "a11y", "nope"], defaults).map((l) => l.key), ["a11y"], "case, spaces and repeats fold; an unknown name is ignored");
+  assert.deepEqual(trialLenses(["a11y"], [...defaults, { key: "a11y", prompt: "project's own" }]), [], "the project's lens wins the key");
+  assert.match(TRIAL_LENSES.a11y.prompt, /^TRIAL LENS\./, "the finder is told it is a trial");
+  assert.match(TRIAL_LENSES.a11y.prompt, /focus lands after a close, delete, save or refused write/);
+});
+
+test("end to end: the trial a11y lens runs only when asked, and leaves a line to fill", async () => {
+  const none = await runWorkflow({ findings: [], seats: {}, proofs: {} });
+  assert.ok(!none.labels.includes("find:a11y"), "no trial without trial_lenses");
+  assert.doesNotMatch(none.out.record, /Trial lens/);
+  const asked = await runWorkflow({ findings: [], seats: {}, proofs: {}, args: { milestone: "F1", trial_lenses: ["a11y"] } });
+  assert.ok(asked.labels.includes("find:a11y"), "the a11y finder is dispatched");
+  assert.match(asked.out.record, /^lenses: \[.*\ba11y\]$/m, "the record's lens set names it");
+  assert.match(asked.out.record, /^Trial lens a11y: <FILL:/m, "a trial line for the session to fill with the overlap");
+});
+
+test("the docs launch the trial lens with the UI trigger, and say the overlap is counted", () => {
+  const CMD = readFileSync(join(HERE, "..", "commands", "milestone-audit.md"), "utf8").replace(/\s+/g, " ");
+  assert.match(CMD, /trial_lenses: \["a11y"\]/);
+  assert.match(CMD, /Trial lens a11y:/);
+  assert.match(CMD, /no earlier record has a filled trial line\*\* \(`grep -h '\^Trial lens a11y:' <backlog\.dir>audits\/\*\.md \| grep -v '<FILL'` prints nothing\)/, "the trial runs once: the launch condition names the filled line");
+  assert.match(CMD, /The trial runs ONCE/);
+  assert.match(CMD, /a launch arg, not an `audit\.lenses` entry, because/);
+  assert.match(SRC, /no earlier audit record has a filled "Trial lens a11y:" line/, "the workflow's whenToUse says the same");
 });

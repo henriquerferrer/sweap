@@ -105,8 +105,12 @@ merged or could not do. Then, in this order:
      locally, agents run only the part a change touches). Change a `verify.*`
      line only if this project's gate is not a just recipe. **A recipe the
      project has no real command for yet (no code yet) keeps its stub**:
-     report it as open. Never replace a stub with `echo` or `true` — CI would
-     then pass without checking anything, and `sweap-setup check` flags it.
+     report it as open. `sweap-setup check` shows it as a `WARN`, not a
+     `FAIL`: the gate recipe fails on purpose, so the first PR (in practice
+     the first `/sweap:roadmap` plan PR) cannot merge until the recipes are
+     filled for the project's stack, and the first run can still start.
+     Never replace a stub with `echo` or `true` — CI would then pass without
+     checking anything, and `sweap-setup check` flags it.
    - every `<fill in for your stack>` step in `.github/workflows/ci.yml` (or
      `ci.yaml`): toolchain setup, e2e prerequisites, optional `services:`
      blocks, the e2e artifact path. `just` itself is already installed by a
@@ -131,7 +135,7 @@ merged or could not do. Then, in this order:
 4. **Last: `sweap-setup check`.** It prints one line per setup fact. Fix
    every `FAIL [agent]` line it prints (the line names the fix), and run it
    again, until only `[owner]` lines, `WARN`, `UNKNOWN`, `WAIVED` and `N/A`
-   remain (a stub left open in step 1 is reported with them). Then report the
+   remain (a stub left open in step 1 is one of the `WARN`s). Then report the
    `[owner]` lines to the human verbatim, each with its fix as the line gives
    it, and end there. The usual ones on a new repo:
    - the `CLAUDE_CODE_OAUTH_TOKEN` secret, without which the `review` check

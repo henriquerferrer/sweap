@@ -695,7 +695,12 @@ export function runCheck({ cwd = process.cwd(), offline = false, gh = makeGh(), 
   if (jstubs.length) stubParts.push(`${justfile} recipe(s) ${jstubs.join(", ")} still \`exit 1\` on the template stub`);
   if (cstubs.length) stubParts.push(`${ciFile} still has template stubs on line(s) ${cstubs.join(", ")}`);
   const fakes = placeholderRecipes(jtext);
-  if (stubParts.length) facts.push({ fact: "stubs", state: "FAIL", tag: "agent", text: `${stubParts.join("; ")}. Fill them in for this project's stack (a project with no code yet keeps the stub and reports it).` });
+  // A WARN, never a FAIL (0.61.0). A stub still `exit 1`s, so the first PR (in
+  // practice the first /sweap:roadmap plan PR, whose CI runs lint, typecheck and
+  // test) cannot merge until the recipes are filled: it enforces itself. As a FAIL
+  // it made a new project's first run unstartable (the kickoff hook refuses on
+  // any FAIL) while its own text said a project with no code keeps the stub.
+  if (stubParts.length) facts.push({ fact: "stubs", state: "WARN", text: `${stubParts.join("; ")}. The gate recipe fails on purpose, so the first PR (in practice the first /sweap:roadmap plan PR) cannot merge until the recipes are filled for this project's stack.` });
   else if (fakes.length) facts.push({ fact: "stubs", state: "WARN", text: `${justfile} recipe(s) ${fakes.join(", ")} only echo or do nothing, so \`just ${fakes[0]}\` runs nothing real and CI's gate passes without checking anything. Put the stack's real command there.` });
   else facts.push({ fact: "stubs", state: "PASS", text: "no unfilled template stub in the justfile or the CI workflow." });
 
