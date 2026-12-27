@@ -263,20 +263,21 @@ const FIX = {
     outcome: { enum: ['pushed', 'blocked', 'gave-up'] },
     summary: { type: 'string', description: 'root cause found, what changed, what was verified; or why this is blocked' },
     question: { type: ['string', 'null'] },
-    distinct_attempt: { type: 'boolean', description: 'true when this round tried a root cause no earlier round tried' },
   },
 }
 
 // ---------------------------------------------------------------------------
 // One dispatcher. agent() resolves to null when the agent is stopped or dies on
-// a terminal API error, and THROWS on other failures (milestone-audit.js
-// learned that the hard way); a usage limit that the run cannot wait out ends
-// as one of the two. Every call goes through here so neither shape can abort
-// the loop without a report, and the run stops with a reason instead.
+// a terminal API error (and, in auto mode from 2027-02-16, when its schema is
+// over 4,096 characters excluding descriptions: see schema-size.test.mjs), and
+// THROWS on other failures (milestone-audit.js learned that the hard way); a
+// usage limit that the run cannot wait out ends as one of the two. Every call
+// goes through here so neither shape can abort the loop without a report, and
+// the run stops with a reason instead.
 const call = async (prompt, opts) => {
   try {
     const out = await agent(prompt, opts)
-    if (out === null || out === undefined) return { ok: false, why: `agent "${opts.label}" returned nothing (stopped, usage limit, or API death)` }
+    if (out === null || out === undefined) return { ok: false, why: `agent "${opts.label}" returned nothing (stopped, usage limit, API death, or a schema over the 4,096-character cap)` }
     return { ok: true, value: out }
   } catch (e) {
     return { ok: false, why: `agent "${opts.label}" threw: ${String((e && e.message) || e)}` }

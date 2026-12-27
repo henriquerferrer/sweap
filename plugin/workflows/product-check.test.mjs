@@ -25,11 +25,11 @@ const PURE = new Function(`${pureSrc[1]}; return { parseArgs, lintTasks, rotateT
 const SHA = "a".repeat(40), PREV = "b".repeat(40);
 const F = (what, severity = "major", extra = {}) => ({ task: "T1", role: "owner", step: "1", what, where: "src/a.ts:1", severity, how: "read", deliberate: false, ...extra });
 const preflight = (over = {}) => ({
-  already: false, already_report: "", running: "", tasks_blob: "", deliberate: [], primary: "/p", repo: "app", default_branch: "main", sha: SHA, sha7: SHA.slice(0, 7), date: "2026-12-19",
-  backlog_dir: "roadmap/", dir: "/s/app/product-checks/F1-aaaaaaa", tree: "/s/app/product-checks/F1-aaaaaaa/tree", swept: [], excluded: ["roadmap/"],
+  already: false, already_report: "", running: "", tasks_blob: "", deliberate: [], primary: "/p", default_branch: "main", sha: SHA, date: "2026-12-19",
+  backlog_dir: "roadmap/", dir: "/s/app/product-checks/F1-aaaaaaa", swept: [], excluded: ["roadmap/"],
   surface: "ui", surface_reason: "", final: false, docs: "README.md",
   live: { ok: true, kind: "ok", reason: "", services_up: "just up", harness: "playwright in e2e/", port: 3999 },
-  prev: { sha: "", path: "", open: [], closed: [], open_count: 0, cut: [], dropped_goals: [], live_status: "", live_kind: "" },
+  prev: { sha: "", open: [], closed: [], open_count: 0, cut: [], dropped_goals: [], live_status: "", live_kind: "" },
   ...over,
 });
 const goodC = (findings = [], over = {}) => ({ findings, setup: "s", attempt: "1700000000", port: 3999, canary: { page_served: true, signup: true, mail_read: true }, pairs_run: 4, pairs_total: 4, tasks_run: ["T1", "T2"], tasks_cut: [], not_runnable: [], stopped_early: null, ...over });
@@ -397,7 +397,7 @@ test("the noise trip converges: a tripped run teaches the ledger its problems, s
   const shas = ["c", "d", "e"].map((c) => c.repeat(40));
   for (const [run, sha] of shas.entries()) {
     const prev = { ...preflight().prev, sha: run ? shas[run - 1] : PREV, path: "r", open: prevOpen, closed: [], open_count: prevOpen.length };
-    const { bundle } = await runCheck({ args: { milestone: `F${run + 1}`, sha }, answers: { preflight: () => preflight({ sha, sha7: sha.slice(0, 7), prev }), "arm A": arm, merge, diff: titleDiff(prevOpen) } });
+    const { bundle } = await runCheck({ args: { milestone: `F${run + 1}`, sha }, answers: { preflight: () => preflight({ sha, prev }), "arm A": arm, merge, diff: titleDiff(prevOpen) } });
     fails.push(/^diff: failed/m.test(bundle.report));
     prevOpen = bundle.report.split("## Open findings")[1].split("\n").filter((l) => /^- pc-/.test(l)).map((l) => { const [key, severity, cls, kind, hold, title, where] = l.slice(2).split(" · "); return { key, severity, cls, kind, hold: hold === "-" ? "" : hold, title, where }; });
   }
@@ -556,7 +556,7 @@ test("dedupe across runs: run 2 matches run 1's open finding and the tool update
     const two = await runCheck({
       args: { milestone: "F2", sha: sha2 },
       answers: {
-        preflight: () => preflight({ sha: sha2, sha7: "ddddddd", prev: { sha: SHA, path: "r", open, closed: [], open_count: 1, cut: [], dropped_goals: [], live_status: "ran", live_kind: "ok" } }),
+        preflight: () => preflight({ sha: sha2, prev: { sha: SHA, path: "r", open, closed: [], open_count: 1, cut: [], dropped_goals: [], live_status: "ran", live_kind: "ok" } }),
         "arm A": arm, merge,
         diff: (p) => ({ prev_entries_read: 1, problems: [{ index: 0, prev_key: open[0].key, state: "matched", evidence: "same cause" }], prev: [] }),
       },
@@ -582,7 +582,7 @@ const twoRuns = async (answers1, answers2 = answers1) => {
   const open = ledgerOf(one.bundle.report);
   const sha2 = "d".repeat(40);
   const prev = { ...preflight().prev, sha: SHA, path: "r", open, closed: [], open_count: open.length };
-  const two = await runCheck({ args: { milestone: "F2", sha: sha2 }, answers: { ...answers2, preflight: () => preflight({ sha: sha2, sha7: "ddddddd", prev, ...(answers2.pre || {}) }), diff: matchByTitle(open) } });
+  const two = await runCheck({ args: { milestone: "F2", sha: sha2 }, answers: { ...answers2, preflight: () => preflight({ sha: sha2, prev, ...(answers2.pre || {}) }), diff: matchByTitle(open) } });
   return { one, two, open };
 };
 const questionRun = {
@@ -727,4 +727,16 @@ test("the write check compares normalised paths, and a failed write first says t
   assert.equal(dots.out.written, true);
   const bad = await runCheck({ answers: { write: () => "FAILED" } });
   assert.match(bad.out.write_failed, /report\.md exists and its status\.json says finished: true, it was written after all/);
+});
+
+test("the arms' tree and the state repo name are derived from preflight's dir and primary, not asked for", async () => {
+  const { calls } = await runCheck({ answers: { preflight: () => preflight({ primary: "/home/u/myrepo/", dir: "/s/myrepo/product-checks/F1-aaaaaaa/" }) } });
+  const tasks = calls.find((c) => c.label === "tasks").prompt;
+  assert.match(tasks, /The arms' tree is \/s\/myrepo\/product-checks\/F1-aaaaaaa\/tree;/);
+  assert.match(tasks, /\/myrepo\/product-checks" belongs to a check/);
+  const armA = calls.find((c) => c.label === "arm A").prompt;
+  assert.match(armA, /absolute paths under \/s\/myrepo\/product-checks\/F1-aaaaaaa\/tree for every Read/);
+  const pre = calls.find((c) => c.label === "preflight").schema;
+  for (const gone of ["repo", "sha7", "tree"]) assert.ok(!(gone in pre.properties), `preflight still asks for ${gone}`);
+  assert.ok(!("path" in pre.properties.prev.properties), "preflight still asks for prev.path");
 });
