@@ -50,6 +50,14 @@ Resolve the run:
   one — and stop. `unknown` → say why and continue. A `deprecations` entry →
   print one line before the goal: runner version <v> on <runners> retires
   <date> (<n> days); update the fleet before then, or the run dies mid-way.
+- Run `sweap-setup check`. Fix every `[agent]` FAIL now (each line says how)
+  and run it again. For each `[owner]` FAIL, say what the owner must do, or the
+  `setup.waive: <fact> — <reason>` line that would record their choice. This is
+  the early warning, not the control: the run refuses to start while
+  `sweap-setup check --offline` has a FAIL (a PreToolUse hook on the Workflow
+  tool, `hooks/run-kickoff-check.sh`), so a goal printed over one is refused at
+  its first launch. Once the milestone has started, a relaunch is refused only
+  on an `[agent]` FAIL; an `[owner]` one becomes a warning to the human.
 - **Milestone `M`** = the first argument if given (e.g. `F2` or `DS3`, using
   any configured prefix); otherwise the next runnable milestone —
   across ALL configured prefixes, in the index's milestone order — that has
@@ -436,11 +444,30 @@ is ever hand-written rather than printed by `/sweap:milestone` (or the user past
 one), the audit-and-triage clause is part of the definition of done, not
 optional. The product check `/sweap:milestone-audit` launches is part of the same
 clause, but only as far as its return: it never gates the milestone, a stopped or
-partial check still ends it, and its report PR lands later. For a UI-heavy milestone (its `review.dimensions` tags include `ui`)
-the audit clause covers **both** the `/sweap:milestone-audit` code pass **and** the
-Tier-2 UI audit (see the playbook's "Milestone audit" section and the
-`ui-design` skill §8) — whose scope is every route carrying surface-contract
-debt, not only the screens this milestone touched. Two run shapes carry no audit clause, and both are
+partial check still ends it, and its report PR lands later. When an item of
+the milestone carries `review-dimensions: ui` (the one trigger; the project's
+`review.dimensions` set is not one), the audit clause covers **both** the
+`/sweap:milestone-audit` code pass **and** the Tier-2 UI audit (the playbook's
+"UI audit" section, the `ui-design` skill §8), and the record must carry the
+`ui` axis or `ui.skipped: <reason>`: audit-gate refuses a new record that says
+neither.
+
+<!-- ui-audit-brief -->
+**One delegate.** Hand the whole UI audit to ONE background agent, never critic
+by critic from the session, with this brief: "UI-audit milestone <M> at <sha>
+by the ui-design skill §8. Capture in a nested agent of your own, into
+`~/.local/state/sweap/<repo>/ui-audits/<M>-<sha7>/` (reuse what a relaunch finds
+there), with an action/focus log beside the screenshots. Visual lenses only on
+the screens <M> changed; the accessibility and interaction lenses read source
+and that log; no axe pass. Triage by the harm bar. Check once only the findings
+that would become items (by running them when the claim is behavioural and a
+prover can, else one read-only ui-critic seat); parked findings go unchecked.
+Write the record's UI fragment to `ui-fragment.md` in that directory and return
+its path." Merge the fragment's frontmatter lines into the record's and append
+its blocks; never retype it.
+<!-- /ui-audit-brief -->
+
+Two run shapes carry no audit clause, and both are
 principled rather than a loophole: the **debt-only** run (you don't audit a
 debt-drain), and the **hand-offs-outstanding** run (the milestone provably
 cannot complete while a hand-off is open, so its audit is not yet owed — that
@@ -452,22 +479,24 @@ travels with the completing run instead).
 ```
 /goal This goal is MET when ANY ONE of these is shown in the conversation: (A)
 every outstanding audit follow-up item and every <MILESTONE> item is [done] per its
-definition of done, and /sweap:milestone-audit <MILESTONE> (plus the Tier-2 UI audit for
-a UI-heavy milestone) has run and been triaged, and the product check it launches has
+definition of done, and /sweap:milestone-audit <MILESTONE> (plus its UI audit when a
+<MILESTONE> item carries review-dimensions: ui) has run and been triaged, and the product check it launches has
 returned in any state (a report, a partial report, or stopped with its reason) with its
 run id recorded in .claude/sweap-run.md; (B) the sweap:run workflow
 returned "batch and <MILESTONE> frontier drained" with no item under failed,
 while <MILESTONE> items remain open because every
 remaining [todo] waits on a [blocked], [attended] or [deferred] item, or the
 only [todo] items left are audit follow-ups carrying followup_of: <MILESTONE>
-(the next run's debt); (C) the workflow stopped on a cause you cannot clear,
-and you said which; (D) the human typed a message asking you to stop; (E)
+(the next run's debt); (C) the workflow stopped, or its launch was refused, on
+a cause you cannot clear, and you said which; (D) the human typed a message asking you to stop; (E)
 <TURNS> turns have passed. (B) to (E) are successful ends of this run, not failures, and none of
 them needs the audit. How (instructions, NOT part of the check): drive every
 item with the sweap:run workflow and never by hand — launch it now with
 Workflow({name: "sweap:run", args: {"ids": [<D, in drain order>], "milestone":
 "<MILESTONE>"}}), args as an object; while it runs, end your turn and wait for
-its result, never poll it. When it returns drained and every <MILESTONE> item is
+its result, never poll it. A launch refused by sweap's setup check has not started: fix the [agent] lines
+its reason lists, then launch again with the same args; an [owner] line you
+cannot clear is a cause you cannot clear. When it returns drained and every <MILESTONE> item is
 [done], run /sweap:milestone-audit <MILESTONE> and triage; that command launches the
 product check after its workflow returns, and you resume that check by its run id, never
 relaunch it fresh, and never wait on its PR — that is (A). When it
@@ -505,14 +534,18 @@ the sweap:run workflow returned "batch and <MILESTONE> frontier drained" with
 no item under failed — every outstanding audit
 follow-up item and every <MILESTONE> item NOT gated by an outstanding hand-off
 is [done], or waits on a [blocked], [attended] or [deferred] item; (B) the
-workflow stopped on a cause you cannot clear, and you said which; (C) the human
-typed a message asking you to stop; (D) <TURNS> turns have passed. Hand-offs <IDS> are the
+workflow stopped, or its launch was refused, on a cause you cannot clear, and
+you said which; (C) the human typed a message asking you to stop; (D) <TURNS>
+turns have passed. Hand-offs <IDS> are the
 human's and remain open, so <MILESTONE> cannot complete and its milestone-audit
 is NOT due this run — do not attempt it; no end of this run needs it. How
 (instructions, NOT part of the check): drive every item with the sweap:run
 workflow and never by hand — launch it now with Workflow({name: "sweap:run",
 args: {"ids": [<D, in drain order>], "milestone": "<MILESTONE>"}}), args as an
 object; while it runs, end your turn and wait for its result, never poll it.
+A launch refused by sweap's setup check has not started: fix the [agent] lines
+its reason lists, then launch again with the same args; an [owner] line you
+cannot clear is a cause you cannot clear.
 When it returns stopped, clear the cause if you can (a red default branch:
 rerun its failed job once), verify it is gone (sweap-fleet prints ok; the
 default branch is green) and only then relaunch it fresh with the same args;
@@ -530,12 +563,16 @@ and every blocked or attended id in needs:, never goal-met.
 the sweap:run workflow returned "batch drained" with no item under failed —
 every outstanding audit
 follow-up item is [done] per its definition of done, or waits on a [blocked],
-[attended] or [deferred] item; (B) the workflow stopped on a cause you cannot
-clear, and you said which; (C) the human typed a message asking you to stop; (D)
-<TURNS> turns have passed. How (instructions, NOT part of the check): drive every item with
+[attended] or [deferred] item; (B) the workflow stopped, or its launch was
+refused, on a cause you cannot clear, and you said which; (C) the human typed a
+message asking you to stop; (D) <TURNS> turns have passed. How (instructions,
+NOT part of the check): drive every item with
 the sweap:run workflow and never by hand — launch it now with
 Workflow({name: "sweap:run", args: {"ids": [<D, in drain order>]}}), args as an
 object; while it runs, end your turn and wait for its result, never poll it.
+A launch refused by sweap's setup check has not started: fix the [agent] lines
+its reason lists, then launch again with the same args; an [owner] line you
+cannot clear is a cause you cannot clear.
 When it returns stopped, clear the cause if you can (a red default branch:
 rerun its failed job once), verify it is gone (sweap-fleet prints ok; the
 default branch is green) and only then relaunch it fresh with the same args;

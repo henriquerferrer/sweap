@@ -197,7 +197,8 @@ its screen is special is not an exception — it is drift.
 which screens have passed under it. A new route, or a contract revision,
 therefore produces *visible* debt rather than silent staleness — the same shape
 `audit-gate.sh` already uses for audit debt. Screens carrying contract debt are
-the Tier-2 audit's scope (§8).
+cleared by the contract's own checks (§6), which enumerate the inventory; the
+Tier-2 audit's visual lenses read only the screens a milestone changed (§8).
 
 ## 3. Mobbin archetype seed — REQUIRED when available
 
@@ -346,31 +347,69 @@ deterministic Playwright/axe test.
 
 ## 8. Tier-2 UI audit (per UI-heavy milestone boundary)
 
-Runs once at a UI-heavy milestone boundary, alongside the code `milestone-audit`
-— see the playbook's "Review dimensions" and "Milestone audit" sections. Structure:
+Runs at a milestone's end, beside the code `milestone-audit`, when **an item of
+the milestone carries `review-dimensions: ui`**. That is the one trigger. The
+record then carries the `ui` axis or `ui.skipped: <reason>` (no app on this
+host, a mobile screen this host cannot drive, the only ui item changes a lint
+rule); audit-gate refuses a new record that says neither.
 
-- **Scoped to the inventory, not the milestone's diff.** The audit's subject is
-  every product-visible route carrying contract debt (§2) — screens never passed
-  under the current contract version, not merely the screens this milestone
-  touched. Auditing only the diff is what lets an untouched screen drift
-  indefinitely.
-- **Independent, anonymized critics** — one per rubric lens — run independently
-  with no cross-talk. This is an ensemble, NOT a debate: do not have critics try
-  to persuade each other (consensus-seeking debate degrades accuracy). Hand the
-  accessibility and interaction lenses each screen's source paths and, where a
-  browser is available, a key-press log: a picture cannot show focus.
-- **Comparative/pairwise judging** (ties allowed): structural lenses judge the
-  built screen *against* references — the project's committed **internal exemplar
-  first**, Mobbin references second when available. The distinctiveness lens
-  judges against the project's own aesthetic, not the reference.
-- **The cross-screen lens is dispatched over a set**, receiving many of the
-  project's own screens at once and ranking which deviate from the majority and
-  the exemplar. Never ask it for per-screen scores.
-- **Independent refutation, majority-survives** — each finding faces an
-  independent skeptic; only majority-surviving findings are confirmed.
-- **Triage → auto-fold:** confirmed findings sort into the three buckets and
-  become `FX.*` items that auto-fold into the next `/sweap:milestone` run. Aesthetic
-  findings = ratchet/roadmap; a11y findings carry gate weight.
+<!-- ui-audit-brief -->
+**One delegate.** Hand the whole UI audit to ONE background agent, never critic
+by critic from the session, with this brief: "UI-audit milestone <M> at <sha>
+by the ui-design skill §8. Capture in a nested agent of your own, into
+`~/.local/state/sweap/<repo>/ui-audits/<M>-<sha7>/` (reuse what a relaunch finds
+there), with an action/focus log beside the screenshots. Visual lenses only on
+the screens <M> changed; the accessibility and interaction lenses read source
+and that log; no axe pass. Triage by the harm bar. Check once only the findings
+that would become items (by running them when the claim is behavioural and a
+prover can, else one read-only ui-critic seat); parked findings go unchecked.
+Write the record's UI fragment to `ui-fragment.md` in that directory and return
+its path." Merge the fragment's frontmatter lines into the record's and append
+its blocks; never retype it.
+<!-- /ui-audit-brief -->
+
+Inside the delegate:
+
+- **Capture is its own nested agent.** A delegate that captured for itself held
+  440k tokens of context at one milestone. Screenshots at Playwright
+  `scale: 'css'`, at most 20 images per critic. The pack directory is durable:
+  a relaunch, or a second run at the same `<M>-<sha7>`, reuses it instead of
+  bringing the app up again. The capture drives every changed screen by
+  keyboard too and writes `actions.log`: per action, the key or click, the
+  focused element after it (`document.activeElement`), any live-region text and
+  `document.title`. A picture cannot show focus.
+- **Lenses where the yield is.** The visual lenses (distinctiveness, hierarchy &
+  density, design-system consistency, cross-screen) run only on the screens the
+  milestone changed: they took 63% of critic spend at a consumer and almost none
+  of their findings became items. The accessibility and interaction & state
+  lenses read each changed screen's source and `actions.log`, which is where the
+  findings that became items came from. No axe pass: the project's axe specs are
+  the gate (§6). Drift on screens the milestone did not touch is for the surface
+  contract's checks, which enumerate the inventory (§2, §6).
+- **Independent, anonymized critics**, one per lens, no cross-talk: an ensemble,
+  never a consensus-seeking debate. Structural lenses judge against the
+  committed internal exemplar first and Mobbin second; distinctiveness against
+  the project's own aesthetic; the cross-screen lens ranks a set (the changed
+  screens plus the exemplar) and never scores one screen.
+- **Triage by the harm bar** (`/sweap:milestone`'s "The harm bar"), as the code
+  audit's findings are: a class makes a follow-up, no class parks the finding in
+  the milestone's one parked item, a direction question is a `blocked` item.
+  Only the harm-class follow-ups are scheduled (debt-first, into the next run);
+  nothing else folds in.
+- **One check, and only where a finding would become an item.** A behavioural
+  claim (focus, an announcement, the keyboard, a state) is re-run in a throwaway
+  worktree, the `audit-prover` way, when the app can be brought up there; any
+  other claim gets one read-only `ui-critic` seat in refuter mode. A refuted
+  finding counts in `ui.refuted` and gets no block. Parked findings are not
+  checked: a three-seat refuter panel removed 1 finding in 103 for 43% of the
+  axis's tokens.
+- **The fragment.** `ui-fragment.md` holds the frontmatter lines (`axes: [ui]`
+  and `ui.raw`, `ui.refuted`, `ui.confirmed`, `ui.lens_mode`, `ui.lenses`,
+  `ui.workflow_run`: the delegate's agent id, `ui.journal_sha256`: the shasum of
+  the pack's `findings.jsonl`, which lists every raw finding and its check) and
+  one block per confirmed finding with its proposed bucket. The session adds the
+  lines to the record's frontmatter (merging `ui` into an existing `axes:`),
+  appends the blocks and fills each disposition.
 
 ## 9. Human spot-check
 

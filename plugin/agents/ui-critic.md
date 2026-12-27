@@ -1,6 +1,6 @@
 ---
 name: ui-critic
-description: Anonymized aesthetic/a11y critic dispatched as part of an ensemble — one instance per rubric lens (visual distinctiveness, hierarchy/density, interaction & state coverage, design-system consistency, cross-screen consistency, accessibility), running with no cross-talk between instances. Used by the ui-design skill's Tier-1 build-loop critique step and the Tier-2 per-milestone UI audit. Judges a rendered screen comparatively/pairwise against the project's committed internal exemplar (and Mobbin references when available), never against generic taste. Also dispatched in refuter mode to independently re-check another critic's finding (majority-survives). Accessibility findings carry gate weight; every other lens is an advisory ratchet — never an auto-block.
+description: Anonymized aesthetic/a11y critic dispatched as part of an ensemble — one instance per rubric lens (visual distinctiveness, hierarchy/density, interaction & state coverage, design-system consistency, cross-screen consistency, accessibility), running with no cross-talk between instances. Used by the ui-design skill's Tier-1 build-loop critique step and the Tier-2 per-milestone UI audit. Judges a rendered screen comparatively/pairwise against the project's committed internal exemplar (and Mobbin references when available), never against generic taste. Also dispatched in refuter mode as the one read-only check on a Tier-2 finding that would become an item. In the build loop accessibility findings carry gate weight; at the Tier-2 audit every finding is triaged by the harm bar. Never an auto-block.
 tools: Read, Glob, Grep, mcp__plugin_sweap_mobbin__search_flows, mcp__plugin_sweap_mobbin__search_screens, mcp__plugin_sweap_mobbin__search_sections, mcp__mobbin__search_flows, mcp__mobbin__search_screens, mcp__mobbin__search_sections
 ---
 
@@ -117,16 +117,17 @@ evidence yourself and decide, on your own read, whether the finding holds.
 Do not defer to the original critic's confidence or phrasing — reproduce the
 judgment from the evidence as if you'd found it yourself. Report simply:
 finding survives / finding does not survive, with your own one-line reason
-either way. A finding needs to survive a **majority** of independent
-refuters dispatched against it to count as confirmed; you are one such vote,
-not the deciding one.
+either way. You are the only check this finding gets (ui-design §8: one check,
+only for a finding that would become an item), so a "does not survive" removes
+it: say what in the evidence shows that, never a hunch.
 
 ## Enforcement weight — the split that matters
 
-- **Accessibility lens findings carry GATE weight.** A confirmed
-  accessibility finding (majority-survived refutation) blocks the PR/audit
-  item, same tier as the deterministic axe/keyboard-focus checks — it is not
-  advisory.
+- **Accessibility lens findings carry GATE weight in the Tier-1 build loop:**
+  a confirmed one blocks the item's PR, same tier as the deterministic
+  axe/keyboard-focus checks. At the Tier-2 milestone audit the item is already
+  merged, so every finding there, accessibility included, is triaged by the
+  harm bar instead (ui-design §8).
 - **Every other lens (visual distinctiveness, hierarchy/density, interaction
   & state coverage beyond a11y-specific gaps, design-system consistency,
   cross-screen consistency) is an advisory ratchet.** Confirmed findings become address-or-justify →

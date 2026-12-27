@@ -131,9 +131,17 @@ in_baseline() { local m; for m in $BASELINE; do [ "$m" = "$1" ] && return 0; don
 # fm_get/frontmatter stay exactly as they are for the ~30 single-key lookups
 # elsewhere (records, referenced follow-ups): one file, one key, no fan-out.
 #
-# Row format: TAB-separated `<followup?>\t<milestone>\t<id>\t<status>`, with the
-# only free-form field (status) LAST so a value containing a tab can never shift
-# the filename-derived fields. Parsing is byte-identical to frontmatter+fm_get:
+# Row format: TAB-separated `<followup?>\t<ui?>\t<milestone>\t<id>\t<status>`,
+# with the only free-form field (status) LAST so a value containing a tab can
+# never shift the filename-derived fields. `<ui?>` is 1 when the item's
+# `review-dimensions:` list holds `ui` (first-wins, like every key here), which
+# is what the UI-axis rule in validate_record reads. The value is read inline
+# (`[ui, security]`, a bare `ui`) or as a YAML block list (`- ui` on the lines
+# that follow an empty value), because roadmap-lint accepts both and a block
+# list the gate cannot see is a silent skip. A ` #` comment is not a tag, and the
+# tag is compared lowercased. Bracket and quote stripping uses single-char
+# alternation (`\[|\]|"|\047`): busybox awk does not strip a `[` or `]` from a
+# bracket expression (checked on macOS awk, mawk 1.3.4 and busybox awk). Parsing is byte-identical to frontmatter+fm_get:
 #   - frontmatter is the block between a `---` on line 1 and the next `---`; a
 #     file whose line 1 is not `---` has NO frontmatter (getline loop breaks),
 #   - `\r$` is stripped before anything is compared or captured (CRLF checkouts),
@@ -149,29 +157,45 @@ in_baseline() { local m; for m in $BASELINE; do [ "$m" = "$1" ] && return 0; don
 # Portable awk only: no gensub/asort/length(array)/ENVIRON.
 TAB=$'\t'   # the row separator below, as an IFS value for `read`
 ITEM_SCAN_AWK='
+function has_ui(v,   parts, k, nk) {
+  sub(/(^|[[:space:]])#.*$/, "", v)
+  gsub(/\[|\]|"|\047/, "", v)
+  nk = split(tolower(v), parts, /[[:space:],]+/)
+  for (k = 1; k <= nk; k++) if (parts[k] == "ui") return 1
+  return 0
+}
 BEGIN {
   for (i = 1; i < ARGC; i += 3) {
     ms = ARGV[i]; id = ARGV[i+1]; path = ARGV[i+2]
-    st = ""; fu = ""; gs = 0; gf = 0; n = 0
+    st = ""; fu = ""; ui = 0; gs = 0; gf = 0; gd = 0; inl = 0; n = 0
     while ((getline ln < path) > 0) {
       sub(/\r$/, "", ln)
       n++
       if (n == 1) { if (ln != "---") break; continue }
       if (ln == "---") break
+      if (inl) {
+        if (ln ~ /^[[:space:]]*-([[:space:]]|$)/) { dv = ln; sub(/^[[:space:]]*-/, "", dv); if (has_ui(dv)) ui = 1; continue }
+        inl = 0
+      }
       if (!gs && index(ln, "status:") == 1) {
         st = substr(ln, 8)
         sub(/^[[:space:]]*/, "", st); sub(/[[:space:]]*$/, "", st); gs = 1
       } else if (!gf && index(ln, "followup_of:") == 1) {
         fu = substr(ln, 13)
         sub(/^[[:space:]]*/, "", fu); sub(/[[:space:]]*$/, "", fu); gf = 1
+      } else if (!gd && index(ln, "review-dimensions:") == 1) {
+        dv = substr(ln, 19); gd = 1
+        sub(/^[[:space:]]+/, "", dv)
+        if (dv == "" || substr(dv, 1, 1) == "#") inl = 1
+        else if (has_ui(dv)) ui = 1
       }
     }
     close(path)
-    printf "%s\t%s\t%s\t%s\n", (fu == "" ? "0" : "1"), ms, id, (st == "" ? "unknown" : st)
+    printf "%s\t%s\t%s\t%s\t%s\n", (fu == "" ? "0" : "1"), ui, ms, id, (st == "" ? "unknown" : st)
   }
   exit
 }'
-item_scan() { # item_scan [dir] -> "<followup?>\t<milestone>\t<id>\t<status>" per item file
+item_scan() { # item_scan [dir] -> "<followup?>\t<ui?>\t<milestone>\t<id>\t<status>" per item file
   local dir="${1:-$BACKLOG_DIR}" f id
   local -a args=()
   for f in "${dir}"*.md; do
@@ -197,7 +221,7 @@ item_rows() { # item_rows [dir] -> "<milestone> <status>" per item file
   # milestone, not members of it — they must not flip it back to incomplete
   # (they drain in the next /sweap:milestone run per the playbook).
   { if [ $# -gt 0 ]; then item_scan "$1"; else printf '%s' "$ITEMS"; fi; } \
-    | awk -F'\t' '$1 == "0" { print $2 " " $4 }'
+    | awk -F'\t' '$1 == "0" { print $3 " " $5 }'
 }
 complete_from() { item_rows "$@" | awk '{tot[$1]++; if($2=="done") d[$1]++} END{for(m in tot) if(d[m]==tot[m]) print m}' | sort; }
 COMPLETE="$(complete_from)"
@@ -352,6 +376,19 @@ handoff_open_at_audit() { # <id> <range_head> <flip-sha> <declared ids> ; 0 = ex
   [ -n "${d:-}" ] || return 1                                    # (1) declared
   [ "$(hg_status_at "$head" "${BACKLOG_DIR}${id}.md")" = "attended" ] || return 1   # (2) open hand-off then
   flip_is_backlog_only "$flip"                                   # (3) no surface
+}
+
+# ui_skip_reason_ok <value>: 0 when `ui.skipped:` carries a reason a reader can act
+# on. The gate cannot judge a reason, but it can refuse the shapes that are a
+# silent skip with one word added: empty, a <placeholder>, a bare word such as
+# skipped / n/a / none / false / todo, or anything under 8 characters.
+ui_skip_reason_ok() {
+  local v="$1" norm
+  [ "${#v}" -ge 8 ] || return 1
+  case "$v" in *'<'*'>'*) return 1 ;; esac
+  norm="$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')"
+  case "$norm" in ""|skipped|skip|na|none|false|true|no|todo|tbd|unknown|notapplicable|later) return 1 ;; esac
+  return 0
 }
 
 # --- record validation ----------------------------------------------------------
@@ -516,7 +553,7 @@ validate_record() { # validate_record <milestone> <file> ; 0 = valid
       done
       set +f
       local done_ids reach id flip
-      done_ids="$(printf '%s' "$ITEMS" | awk -F'\t' -v m="$m" '$1 == "0" && $2 == m && $4 == "done" { print $3 }')"
+      done_ids="$(printf '%s' "$ITEMS" | awk -F'\t' -v m="$m" '$1 == "0" && $3 == m && $5 == "done" { print $4 }')"
       if [ -n "$done_ids" ]; then
         # ONE `git rev-list <range_head>` per record in place of one
         # `git merge-base --is-ancestor <flip> <range_head>` per done item: a
@@ -624,6 +661,38 @@ DONE_ITEMS_EOF
     fi
     total_confirmed=$((total_confirmed + axconf))
   done
+
+  # --- the UI axis is owed when a member item carries `review-dimensions: ui` ---
+  # 3 of a consumer's last 7 audits skipped the UI axis with nothing saying so,
+  # one of them a milestone whose goal required it. The trigger is the one the
+  # UI audit itself uses: any member item (follow-ups are debt, not members)
+  # tagged `ui`. Either the record declares the axis (`axes: [ui]` plus its
+  # ui.* keys, checked above) or it says why not in `ui.skipped: <reason>`. A
+  # skip is legitimate (a lint-only item tagged ui, a mobile screen this host
+  # cannot drive); a SILENT skip is what this refuses.
+  #
+  # FORWARD-ONLY BY GIT PROVENANCE, never by a key the record carries: a key the
+  # writer emits is a key the writer can omit, and a sweap_format bump would
+  # invalidate every merged record. So the rule judges only a record whose path
+  # is absent from MAIN_REF (the default branch, or the PR's base in CI), the
+  # record authored by the work under review. A record already merged is never
+  # judged by it: --check re-validates every complete record on every PR, and a
+  # retroactive FAIL here would put merged records in debt and red every PR.
+  # Unknown anchor (no origin/main): the record reads as new and is judged, the
+  # same fail-closed reading the milestone boundary uses.
+  local ui_ids ui_skip
+  ui_ids="$(printf '%s' "$ITEMS" | awk -F'\t' -v m="$m" '$1 == "0" && $2 == "1" && $3 == m { printf "%s%s", sep, $4; sep = ", " }')"
+  if [ -n "$ui_ids" ] && ! git cat-file -e "${MAIN_REF}:${rec}" 2>/dev/null; then
+    case " $axes " in
+      *" ui "*) : ;;
+      *)
+        ui_skip="$(fm_get "$rec" 'ui\.skipped' | sed -e 's/[[:space:]]#.*$//' -e 's/^#.*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/" -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        if ! ui_skip_reason_ok "$ui_skip"; then
+          fail "record $rec: $m has item(s) tagged review-dimensions: ui ($ui_ids) but the record has no UI axis — run the Tier-2 UI audit (ui-design §8) and add axes: [ui] with its ui.* keys, or record why it did not run in ui.skipped: <reason> (a real reason: at least 8 characters, not a placeholder or a word such as skipped, n/a, none, todo). Only records not yet on $MAIN_REF are judged by this rule."; ok=0
+        fi
+        ;;
+    esac
+  fi
   body="$(awk '{ sub(/\r$/,"") } NR==1 && $0=="---" { infm=1; next } infm && /^---$/ { infm=0; next } !infm { print }' "$rec")"
   blocks="$(printf '%s\n' "$body" | grep -c '^### ' || true)"
   # Blocks are DISPOSITIONS, not findings, and the two have different
@@ -749,7 +818,7 @@ if [ "$MODE" = "--check" ]; then
   # Same item set as before (ITEMS is the one scan of the working tree, in glob
   # order); only the per-file status lookup moved into that scan. Follow-up
   # items are NOT excluded here — a hand-off is judged wherever it lives.
-  while IFS="$TAB" read -r _fu _ms id status; do
+  while IFS="$TAB" read -r _fu _ui _ms id status; do
     [ -n "$id" ] || continue
     [ "$status" = "attended" ] || continue
     f="${BACKLOG_DIR}${id}.md"
@@ -780,7 +849,7 @@ ATTENDED_EOF
   # It is surfacing, not enforcement, and deliberately so: skipping the carry
   # increment buys an agent nothing it wants, so it is not the shortcut shape
   # that earns a mechanism here (contrast the hand-off provenance check above).
-  while IFS="$TAB" read -r _fu _ms id status; do
+  while IFS="$TAB" read -r _fu _ui _ms id status; do
     [ -n "$id" ] || continue
     [ "$status" = "blocked" ] || continue
     f="${BACKLOG_DIR}${id}.md"

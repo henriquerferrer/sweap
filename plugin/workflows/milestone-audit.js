@@ -1,7 +1,7 @@
 export const meta = {
   name: 'milestone-audit-workflow',
   description: 'Adversarial cross-feature audit of a merged milestone (finders → refuters → confirmed findings)',
-  whenToUse: 'After the last item of a milestone merges, before the next milestone brainstorm. Pass {range: "<base>..<head>", milestone: "F#"} (a bare milestone-id string is also accepted, e.g. "F6") or omit args and let the Scope stage infer the range from the item files at status: done under backlog.dir (roadmap/ by default; backlog.file is the index). The workflow throws if the resolved milestone does not match a requested one — it never silently falls back to auditing whatever merged most recently.',
+  whenToUse: 'After the last item of a milestone merges, before the next milestone brainstorm. Pass {range: "<base>..<head>", milestone: "F#"}, plus trial_lenses: ["a11y"] when an item of the milestone carries review-dimensions: ui and no earlier audit record has a filled "Trial lens a11y:" line (a bare milestone-id string is also accepted, e.g. "F6") or omit args and let the Scope stage infer the range from the item files at status: done under backlog.dir (roadmap/ by default; backlog.file is the index). The workflow throws if the resolved milestone does not match a requested one — it never silently falls back to auditing whatever merged most recently.',
   phases: [
     { title: 'Scope', detail: 'map the milestone surface (tables, routes, server fns) and resolve audit.lenses' },
     { title: 'Find', detail: 'one finder per lens over the merged whole' },
@@ -206,6 +206,27 @@ if (typeof args === 'string' && /\.\.|range|^\s*[[{]/i.test(args)) {
   )
 }
 
+// TRIAL-START
+// A TRIAL lens runs only when the launch asks for it by name (`trial_lenses:
+// ["a11y"]`), never from the defaults or audit.lenses, and the record says it
+// was a trial. `a11y` (0.61.0): of the 12 UI-audit findings that became items
+// over F13-F19 at a consumer, most were focus and announcement defects found by
+// READING source, not by looking at screenshots. This asks whether a code-audit
+// finder finds them as well. It runs beside the UI axis, and the session counts
+// the overlap in the record's trial line before anyone trusts it alone. A
+// project lens with the same key wins, and then no trial runs.
+const TRIAL_LENSES = {
+  a11y: { key: 'a11y', prompt: 'TRIAL LENS. Audit the milestone\'s UI source for accessibility and interaction defects that a screenshot cannot show: where focus lands after a close, delete, save or refused write (a visible element, never <body>); loading and failure announced from a live region that is not itself replaced; document.title on a route change; every control reachable and operable by keyboard; custom controls with an accessible name and role; dialogs that hold focus and return it. Cite the component and the handler. Skip what the project\'s own axe or e2e specs already assert.' },
+}
+const trialLenses = (names, have) => {
+  const list = Array.isArray(names) ? names : typeof names === 'string' ? [names] : []
+  const keys = new Set(have.map((l) => l.key))
+  return [...new Set(list.map((n) => String(n).trim().toLowerCase()))]
+    .filter((n) => TRIAL_LENSES[n] && !keys.has(n))
+    .map((n) => TRIAL_LENSES[n])
+}
+// TRIAL-END
+
 const requestedMilestone = unquoteMilestone(typeof args === 'string' ? args : (args?.milestone ?? null)) || null
 const range = typeof args === 'string' ? null : (args?.range ?? null)
 const milestone = requestedMilestone ?? 'the most recently completed milestone'
@@ -299,7 +320,9 @@ const mergeLenses = (defaults, extra, mode) => {
   return [...byKey.values()]
 }
 // LENSES-END
-const LENSES = mergeLenses(DEFAULT_LENSES, lensConfig?.lenses ?? [], lensConfig?.mode)
+const CONFIGURED = mergeLenses(DEFAULT_LENSES, lensConfig?.lenses ?? [], lensConfig?.mode)
+const TRIALS = trialLenses(typeof args === 'object' ? args?.trial_lenses : null, CONFIGURED)
+const LENSES = [...CONFIGURED, ...TRIALS]
 
 // READ-ONLY IS A TOOLSET, NOT A SENTENCE. Every Find/Refute agent runs as
 // `audit-reader` (agents/audit-reader.md: Read, Grep, Glob — no Write, no Edit,
@@ -892,6 +915,12 @@ const record = [
   '',
   `# ${scope?.milestone ?? 'milestone'} audit`,
   '',
+  // A trial lens that reported leaves one line for the session to fill at
+  // triage: what it found that the UI axis also found, and the reverse.
+  ...TRIALS.filter((l) => reporting.includes(l.key)).flatMap((l) => [
+    `Trial lens ${l.key}: <FILL:its N findings; how many the UI axis also found; how many UI-axis accessibility or interaction findings it missed>`,
+    '',
+  ]),
   ...confirmed.flatMap((f, i) => {
     // An unverified finding is a TEST-COVERAGE GAP, not an established defect:
     // nothing disproved it and nothing demonstrated it. Saying so in the block

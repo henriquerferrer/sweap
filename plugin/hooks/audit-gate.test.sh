@@ -1353,5 +1353,176 @@ run_gate "$R" --check
 check "T76c: a \`disposition:\` line inside the Refuted section breaks the last block => invalid" 1
 check_out "T76c: names the last block" "finding block 2 needs exactly one disposition"
 
+# --- T80-T89: the UI axis is owed when a member item carries `review-dimensions: ui` ---
+# 3 of a consumer's last 7 audits skipped the UI axis silently. A record not yet
+# on the default branch (MAIN_REF) must declare `axes: [ui]` or say why not in
+# `ui.skipped: <reason>`. Forward-only by git provenance: a record already on
+# MAIN_REF is never judged by this rule, or every merged record without the
+# axis would be debt and --check would red every PR.
+# mk_ui_item <repo> <id> <dims> [extra]: an item whose review-dimensions is <dims>.
+mk_ui_item() {
+  { printf -- '---\nid: %s\ntitle: %s\nstatus: done\ndepends_on: []\nreview-dimensions: %s\n' "$2" "$2" "$3"
+    [ -n "${4:-}" ] && printf '%s\n' "$4"
+    printf -- '---\n\n# %s\n' "$2"
+  } > "$1/roadmap/$2.md"
+}
+# ui_repo <name> <dims>: F1.1 untagged + F1.2 tagged <dims>, both done; echoes "<repo> <base>".
+ui_repo() {
+  local r b; r="$(new_repo "$1")"; b="$(head_sha "$r")"
+  mk_item "$r" F1.1 'done'; mk_ui_item "$r" F1.2 "$2"; commit_all "$r"
+  printf '%s %s\n' "$r" "$b"
+}
+set_key() { # set_key <repo> <milestone> <line>: add a frontmatter line to the record
+  python3 - "$1/roadmap/audits/$2.md" "$3" <<'EOF'
+import sys
+p, line = sys.argv[1], sys.argv[2]
+s = open(p).read().split('---')
+s[1] = s[1].rstrip('\n') + '\n' + line + '\n'
+open(p, 'w').write('---'.join(s))
+EOF
+}
+
+# T80: a new record, a ui-tagged member, no axis and no skip => invalid, naming the item.
+read -r R base <<<"$(ui_repo t80 '[ui]')"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+run_gate "$R" --check
+check "T80: ui-tagged member, new record without the UI axis => invalid" 1
+check_out "T80: names the tagged item and the way out" "F1 has item(s) tagged review-dimensions: ui (F1.2) but the record has no UI axis.*ui.skipped: <reason>"
+
+# T81: the same record with the axis declared => valid.
+add_axis "$R" F1 ui 3 3 0
+commit_all "$R" axis
+run_gate "$R" --check
+check "T81: ... with axes: [ui] and its keys => valid" 0
+
+# T82: ui.skipped with a reason stands in for the axis.
+read -r R base <<<"$(ui_repo t82 '[security, ui]')"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+set_key "$R" F1 'ui.skipped: the only ui-tagged item changes a lint rule; no screen changed'
+commit_all "$R" rec
+run_gate "$R" --check
+check "T82: ui.skipped: <a reason> in place of the axis => valid" 0
+
+# T83: ui.skipped needs a real reason: empty, blank quotes, or the template placeholder => invalid.
+for v in 'ui.skipped:' 'ui.skipped:    ' 'ui.skipped: ""' "ui.skipped: ''" 'ui.skipped: <reason>' \
+  'ui.skipped: skipped' 'ui.skipped: n/a' 'ui.skipped: none' 'ui.skipped: false' 'ui.skipped: -' 'ui.skipped: todo' \
+  'ui.skipped: TODO.' 'ui.skipped: Skipped.' 'ui.skipped: no app' 'ui.skipped: # TODO' 'ui.skipped: <reason> TBD' \
+  'ui.skipped: not applicable' 'ui.skipped: x  # the whole reason is a comment'; do
+  mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+  set_key "$R" F1 "$v"
+  commit_all "$R" "skip: $v"
+  run_gate "$R" --check
+  check "T83: '$v' is not a reason => invalid" 1
+  check_out "T83: '$v' fails on the UI rule" "has no UI axis"
+done
+
+# T84: FORWARD-ONLY. A record already on the default branch without the UI axis
+# stays valid (it predates the rule); the very same bytes not yet on the anchor
+# are judged.
+read -r R base <<<"$(ui_repo t84 '[ui]')"
+before="$(head_sha "$R")"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+anchor_main "$R"
+run_gate "$R" --check
+check "T84: a pre-existing record (on origin/main) without the UI axis => still valid" 0
+with_anchor "$before" "$R" --check
+check "T84: the same record, not yet on the anchor => judged, invalid" 1
+check_out "T84: it fails on the UI rule" "has no UI axis"
+mk_item "$R" F2.1 todo; commit_all "$R" next
+run_gate "$R" --files roadmap/F2.1.md
+check "T84: merge mode, record on origin/main => no debt, the PR is allowed" 0
+with_anchor "$before" "$R" --files roadmap/F2.1.md
+check "T84: merge mode, record not on the anchor => debt, the PR is denied" 1
+
+# T85: a record edited after it merged (regenerated) is still the merged record's path => not judged.
+echo "regenerated" >> "$R/roadmap/audits/F1.md"
+commit_all "$R" regen
+run_gate "$R" --check
+check "T85: a merged record edited later is not judged by the rule" 0
+
+# T86: only MEMBER items trigger it: a ui-tagged follow-up of another milestone is debt, not a member.
+R="$(new_repo t86)"; base="$(head_sha "$R")"
+mk_item "$R" F1.1 'done'; mk_ui_item "$R" F1.2 '[ui]' 'followup_of: F0'; commit_all "$R"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+run_gate "$R" --check
+check "T86: a ui-tagged follow-up is not a member => no UI axis owed" 0
+
+# T87: a ui-tagged item of ANOTHER milestone does not reach this record.
+R="$(new_repo t87)"; base="$(head_sha "$R")"
+mk_item "$R" F1.1 'done'; mk_ui_item "$R" F2.1 '[ui]'; mk_item "$R" F2.2 todo; commit_all "$R"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+run_gate "$R" --check
+check "T87: ui on another milestone's item => not owed here" 0
+
+# T88: the tag is a list element, never a substring: [gui, uix] owes nothing; a bare `ui` does.
+read -r R base <<<"$(ui_repo t88 '[gui, uix]')"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+run_gate "$R" --check
+check "T88: [gui, uix] is not ui => valid" 0
+read -r R base <<<"$(ui_repo t88b 'ui')"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+run_gate "$R" --check
+check "T88: a bare review-dimensions: ui => owed" 1
+check_out "T88: on the UI rule" "has no UI axis"
+
+# T89: first-wins applies to review-dimensions like every key: [] then [ui] => not tagged.
+read -r R base <<<"$(ui_repo t89 '[]')"
+mk_ui_item "$R" F1.2 '[]' 'review-dimensions: [ui]'
+commit_all "$R" dup
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+run_gate "$R" --check
+check "T89: duplicate review-dimensions, first ([]) wins => valid" 0
+
+# --- T90-T93: block-list review-dimensions, comments, case (0.61.0 fix round) ---
+# roadmap-lint accepts a YAML block list, so the gate must read one: a ui tag it
+# cannot see is the silent skip the rule exists to stop.
+ui_block_item() { # ui_block_item <repo> <id> <lines after the key>
+  printf -- '---\nid: %s\ntitle: %s\nstatus: done\ndepends_on: []\nreview-dimensions:\n%s\n---\n\n# %s\n' "$2" "$2" "$3" "$2" > "$1/roadmap/$2.md"
+}
+k=0
+for form in '  - ui' $'  - security\n  - ui' $'- security\n- ui  # the screens' $'  - UI'; do
+  k=$((k + 1)); R="$(new_repo "t90$k")"; base="$(head_sha "$R")"
+  mk_item "$R" F1.1 'done'; ui_block_item "$R" F1.2 "$form"; commit_all "$R"
+  bash "$HERE/roadmap-lint.sh" "$R/roadmap/F1.2.md" >/dev/null 2>&1; RC=$?; OUT="lint"
+  check "T90: roadmap-lint accepts the block form [$(printf '%s' "$form" | tr '\n' '|')]" 0
+  mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+  commit_all "$R" rec
+  run_gate "$R" --check
+  check "T90: block-list ui [$(printf '%s' "$form" | tr '\n' '|')] => owed" 1
+  check_out "T90: on the UI rule" "has no UI axis"
+done
+R="$(new_repo t91)"; base="$(head_sha "$R")"
+mk_item "$R" F1.1 'done'; ui_block_item "$R" F1.2 $'  - security\n  - migration'; commit_all "$R"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+run_gate "$R" --check
+check "T91: a block list without ui => not owed" 0
+R="$(new_repo t92)"; base="$(head_sha "$R")"
+mk_item "$R" F1.1 'done'; mk_ui_item "$R" F1.2 '[security]  # no ui in this one'; commit_all "$R"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+run_gate "$R" --check
+check "T92: a comment naming ui is not a tag" 0
+read -r R base <<<"$(ui_repo t93 '[Security, UI]')"
+mk_record "$R" F1 "$base" "$(head_sha "$R")" 0 0 0 "" "finders_reporting: 6"
+commit_all "$R" rec
+run_gate "$R" --check
+check "T93: [Security, UI] is tagged ui (case-folded) => owed" 1
+
+# T94: portable awk. busybox awk does not strip `[` or `]` through a bracket
+# expression, and macOS awk does not read \047 inside one, so the item scan's
+# character stripping is single-char alternation (checked by hand on macOS awk,
+# mawk 1.3.4 and busybox awk; this pins the shape so it cannot drift back).
+scan_src="$(sed -n "/^ITEM_SCAN_AWK='/,/^}'/p" "$GATE")"
+RC="$(printf '%s\n' "$scan_src" | grep -cE '(gsub|sub)\(/\[[^]/]*(\\\[|\\\]|\\047)' || true)"; OUT="$scan_src"
+check "T94: no bracket expression strips [ ] or \\047 in the item scan" 0
+
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" = 0 ]
