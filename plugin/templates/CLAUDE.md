@@ -17,8 +17,8 @@ backlog.file:     ROADMAP.md
 backlog.dir:      roadmap/                  # one file per item — see playbook "Backlog format"
 backlog.prefix:   F                        # one or more comma-separated prefixes, e.g. `F` or `F, DS`
 # services.up:    just services-up          # uncomment only if you have local test services
-# test.url:       http://localhost:3000     # /sweap:walkthrough only — where the acceptance pass opens the app; never production
-# test.seed:      just seed-test            # /sweap:walkthrough (and the product check's live arm, on its throwaway copy) — the ONE command allowed to create test data
+# test.url:       http://localhost:3000     # where a hand-run acceptance pass opens the app; never production
+# test.seed:      just seed-test            # the ONE command allowed to create test data (the product check's live arm uses it on its throwaway copy)
 audit.lenses:     default
 audit.baseline:   []
 review.dimensions: security, ui, migration

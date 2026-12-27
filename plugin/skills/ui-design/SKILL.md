@@ -388,7 +388,8 @@ spot-check nobody scheduled is the failure mode `attended` exists to prevent.
 fully specified before someone looks at real output — this is a measured
 phenomenon, not a drafting failure ([Shankar et al., UIST
 2024](https://people.eecs.berkeley.edu/~bjoern/papers/shankar-validators-uist2024.pdf)),
-so the walkthrough is the only thing that can produce some of these criteria.
+so a person looking at real output is the only thing that can produce some of
+these criteria.
 Each finding converts **once** into a contract clause plus its
 inventory-enumerating check, after which no human re-checks it. Findings left as
 prose in an idea file teach the pipeline nothing and will be rediscovered by

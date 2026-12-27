@@ -5,7 +5,7 @@
 // Run: node --test plugin/tools/sweap-film.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, statSync, realpathSync, chmodSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, statSync, realpathSync, chmodSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -145,12 +145,24 @@ test("tour.ts refuses to film anything but a local app", async () => {
   for (const u of ["http://localhost:3100/app", "http://127.0.0.1:4317/", "http://[::1]:8080/"]) assert.doesNotThrow(() => assertLocal(page(u)));
 });
 
-test("the end of a milestone run and the next kickoff both remind, never ask: walkthrough or demo", () => {
+test("the end of a milestone run and the next kickoff both remind, never ask: demo", () => {
   const book = readFileSync(join(PLUGIN, "playbook", "agentic-loop-playbook.md"), "utf8");
-  assert.match(book, /`<M> is done: \/sweap:walkthrough <M>\nto walk it with me, or \/sweap:demo <M> to film what it delivered\.`/);
+  assert.match(book, /`<M> is done: \/sweap:demo <M> to\nfilm what it delivered\.`/);
   const ms = readFileSync(join(PLUGIN, "commands", "milestone.md"), "utf8");
-  assert.match(ms, /or \/sweap:demo <Mprev> to film what it delivered/);
-  assert.match(ms, /never start `\/sweap:walkthrough` or `\/sweap:demo` from here/);
+  assert.match(ms, /Reminder: <Mprev> shipped <n> items\. \/sweap:demo <Mprev> films what it delivered\./);
+  assert.match(ms, /never start `\/sweap:demo` from here/);
+});
+
+// /sweap:walkthrough stays available but is never suggested (owner's call,
+// 2026-12-27): only its own command file names it. The board lib's comments
+// document the helpers it calls and are not read by any agent.
+test("nothing but its own command file names /sweap:walkthrough", () => {
+  const walk = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(join(d, e.name)) : [join(d, e.name)]);
+  const files = ["playbook", "commands", "skills", "templates", "agents", "workflows", "hooks"].flatMap((d) => walk(join(PLUGIN, d)))
+    .concat([join(PLUGIN, "..", "README.md")])
+    .filter((f) => !/\.test\.|\/commands\/walkthrough\.md$/.test(f) && /\.(md|js|mjs|sh|ya?ml|json)$/.test(f));
+  const hits = files.filter((f) => /sweap:walkthrough/.test(readFileSync(f, "utf8")));
+  assert.deepEqual(hits.map((f) => f.slice(PLUGIN.length + 1)), []);
 });
 
 function mkdirP(p) { mkdirSync(p, { recursive: true }); return p; }
