@@ -14,14 +14,21 @@ Run the scaffold now:
 "${CLAUDE_PLUGIN_ROOT}"/hooks/scaffold.sh <<< "$(printf '{"cwd":"%s","source":"init-command"}' "$PWD")"
 ```
 
-If it prints that this folder is not a git repository, nothing was created: stop and tell the user that, with its `git init` step.
+It prints one `sweap init:` line per step on every run, "in sync" included,
+and exits 1 only on a real failure (a copy or sync that failed, a settings file
+it could not write). A silent run is a broken run: say so rather than reading it
+as "nothing to do". If it prints that this folder is not a git repository,
+nothing was created: stop and tell the user that, with its `git init` step. On
+any other `FAILED` line, fix the cause it names and run it again.
 
 This mechanically, idempotently:
 
 1. **Never overwrites project-owned files.** For each template file under
    `${CLAUDE_PLUGIN_ROOT}/templates/`, if the destination already exists in
    this project, it's skipped. Only missing files are created (the
-   sweap-managed set in item 3 is the sole exception).
+   sweap-managed set in item 3 is the sole exception). This runs on every
+   `/sweap:init`, so a deleted file comes back; `.github/scripts/ci-status.sh`
+   and `ci-summary.sh` are among the templates.
 2. **CLAUDE.md merge:** if the project already has a `CLAUDE.md` but it lacks a
    `## sweap config` block, appends the template's `<!-- sweap:begin -->` …
    `<!-- sweap:end -->` region (playbook pointer + config block + standing-prefs,
@@ -58,13 +65,20 @@ This mechanically, idempotently:
    every session start (the gitignore step runs before the already-scaffolded
    fast-guard), so an existing project gains a newly-added rule on its next
    session; this command is the manual repair path.
+5. **Settings:** ensures `.claude/settings.json` sets
+   `env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP` and allowlists every sweap
+   command as `Bash(<name>:*)` in `permissions.allow`. Merge only: nothing is
+   removed, and a command that already has a deny or ask rule is left alone
+   and named (that is how an owner keeps one prompted). A symlinked, CRLF or
+   invalid settings file is not edited; the line says so.
 
 **How a session reaches the plugin's scripts (no setup needed).** Claude Code
 adds `<plugin-root>/bin` to the Bash tool's PATH for every ENABLED plugin, so
-while sweap is enabled the project gets four bare commands: `sweap-merge` (the
-merge driver), `sweap-roadmap-lint` (the per-item spec gate), `sweap-stranded`
-(the stranded-branch detector) and `sweap-note` (the discovered/idea inbox
-writer). Nothing is written into the project and nothing is vendored. This is
+while sweap is enabled the project gets its bare commands, among them
+`sweap-merge` (the merge driver), `sweap-roadmap-lint` (the per-item spec gate),
+`sweap-stranded` (the stranded-branch detector), `sweap-note` (the
+discovered/idea inbox writer) and `sweap-setup` (the setup check). Nothing is
+written into the project and nothing is vendored. This is
 the *only* way a session can reach them: `${CLAUDE_PLUGIN_ROOT}` is exported
 for HOOK execution only and is UNSET in a model-issued Bash tool call, so the
 old `bash "${CLAUDE_PLUGIN_ROOT}/hooks/<x>.sh"` spelling expanded to
@@ -75,67 +89,66 @@ from its own directory, so it must run from the plugin dir beside its siblings
 — a vendored copy would find neither. `bin/` gives it a stable, allowlistable
 name *without* moving the script out of the plugin dir.
 
-Report back to the human exactly what the script's summary said it created,
-kept, or merged. Then walk through this checklist regardless of what the
-script reported (these are the fill-ins the script cannot do for you):
-   - **Decide how the audit gate is enforced — check the plan first.** Run
-     `gh api repos/{owner}/{repo}/rulesets` to see which case you are in.
-     - *403 "Upgrade to GitHub Pro"* (a private repo on Free — sweap's default
-       assumption): rulesets and branch protection do not exist for you, and
-       there is NOTHING to configure. Enforcement is `pre-merge-gate.sh`, which
-       already denies any `gh pr merge` whose check rollup is not fully green,
-       and `audit-gate` is now in that rollup. Tell the human plainly that a
-       merge from the GitHub web UI bypasses the hook and is caught only after
-       the fact by `post-merge-auditcheck.sh` — do not claim protection the
-       plan cannot provide.
-     - *Otherwise* (public, org, or Pro): make `audit-gate` a REQUIRED check
-       pinned to the GitHub Actions app (id `15368`), never "any source". Do not
-       add a required-review rule on a solo repo — you cannot approve your own
-       PR and it wedges every merge.
-     Either way keep the default `GITHUB_TOKEN` read-only. Path-protecting
-     `.github/scripts/**` needs an org-scoped push ruleset and is not available
-     to a personal repo — the scaffold's rewrite-on-drift is what covers those
-     files instead.
-   - Fill in the `verify.typecheck` / `verify.lint` / `verify.e2e` commands in
-     the `## sweap config` block (`verify.e2e` is what CI runs in full — unit +
-     integration + e2e — as the authoritative merge gate; locally, agents run only
-     the part a change touches).
-   - Fill in every `# <fill in for your stack>` stub in `justfile` (recipe
-     bodies for `lint`, `typecheck`, `test`, `e2e`, and optionally
-     `services-up`/`services-down`). Leave the `merge` / `merge-status`
-     recipes alone — they are complete.
-   - **Allowlist the merge driver** in the project's `.claude/settings.json`:
-     add **`Bash(sweap-merge:*)`** to `permissions.allow` — and, if they should
-     also run unprompted, `Bash(sweap-roadmap-lint:*)`,
-     `Bash(sweap-stranded:*)` and `Bash(sweap-note:*)`. The `:*` suffix is the
-     documented equivalent of a trailing ` *`, so `Bash(sweap-merge:*)` matches
-     `sweap-merge watch 12` and bare `sweap-merge`, and the space it implies
-     stops it matching some unrelated `sweap-merge…` program. Without the rule
-     the driver prompts while `Bash(gh pr merge:*)` does not, so every run
-     routes around it — that is exactly how a consumer's first run with the driver
-     installed used it zero times. Allowlisting is only possible because the
-     name is stable: a prefix pattern against the script's own path is not,
-     since the plugin cache path carries a commit sha and changes on every
-     version bump.
-   - Fill in every `<fill in for your stack>` step in
-     `.github/workflows/ci.yml` (toolchain setup, e2e prerequisites, optional
-     `services:` blocks, the e2e artifact path).
-   - Write `.github/scripts/ci-status.sh` and `.github/scripts/ci-summary.sh`
-     to emit the JSON status-block convention documented in CLAUDE.md's CI
-     section (or generate them via the `agentic-ci` skill).
-   - Generate a `CLAUDE_CODE_OAUTH_TOKEN` repo secret (`claude setup-token`,
-     then `gh secret set`) so `.github/workflows/claude-review.yml` runs.
-     That workflow is SWEAP-MANAGED as of 0.20.0 — the scaffold keeps it in
-     lockstep with the plugin's copy, so a fix to the verdict gate reaches this
-     repo on the next session as an ordinary working-tree diff to review and
-     commit. Do not hand-edit it; it has three seams instead:
-     `RUNNER_LABELS` (repo variable, a JSON array — use the full label fence,
-     e.g. `["self-hosted","general"]`, not a single label), `CLAUDE_REVIEWER_LOGIN`
+Report back to the human what the script's lines said it created, kept,
+merged or could not do. Then, in this order:
+
+1. **Fill in the stack-specific parts** (these need judgement; no script does
+   them):
+   - every `# <fill in for your stack>` stub in the justfile: the recipe
+     bodies for `lint`, `typecheck`, `test`, `e2e`, and
+     `services-up`/`services-down` only if this project has local services.
+     Leave the `merge` / `merge-status` recipes alone — they are complete. The
+     `## sweap config` block already sets `verify.typecheck: just typecheck`,
+     `verify.lint: just lint` and `verify.e2e: just ci-local`, so the
+     justfile is where the stack's commands go (`verify.e2e` is what CI runs
+     in full — unit + integration + e2e — as the authoritative merge gate;
+     locally, agents run only the part a change touches). Change a `verify.*`
+     line only if this project's gate is not a just recipe. **A recipe the
+     project has no real command for yet (no code yet) keeps its stub**:
+     report it as open. Never replace a stub with `echo` or `true` — CI would
+     then pass without checking anything, and `sweap-setup check` flags it.
+   - every `<fill in for your stack>` step in `.github/workflows/ci.yml` (or
+     `ci.yaml`): toolchain setup, e2e prerequisites, optional `services:`
+     blocks, the e2e artifact path. `just` itself is already installed by a
+     pinned step.
+2. **Run `sweap-setup github` and relay its lines.** It makes `audit-gate` a
+   required check pinned to the GitHub Actions app where GitHub allows one,
+   from the repo named by `git remote get-url origin`. It says `N/A` on a
+   private Free repo (there `pre-merge-gate.sh` is the enforcement and a merge
+   from the GitHub web UI bypasses it: say that plainly), and `DEFERRED` until
+   `audit-gate.yml` is on `main` — at init it is not committed yet, and that is
+   fine: **the required check is then set automatically once the scaffold PR
+   is merged**. `github` records its outcome under the git directory, and the
+   next session start after `audit-gate.yml` reaches `origin/main` runs it
+   again by itself, detached (then at most once a day until it is set, and a
+   problem only the owner can fix is named once a day). It also reports whether
+   the default `GITHUB_TOKEN` is read-only. Exit 0 is PASS / N/A / DEFERRED /
+   WAIVED, 1 a FAIL, 2 an UNKNOWN. Do not hand-write a ruleset; do not add a
+   required-review rule.
+3. Write the first milestone with `/sweap:roadmap` (one file per item under
+   `roadmap/`; the `ROADMAP.md` index lists milestones only), if the human
+   wants one now.
+4. **Last: `sweap-setup check`.** It prints one line per setup fact. Fix
+   every `FAIL [agent]` line it prints (the line names the fix), and run it
+   again, until only `[owner]` lines, `WARN`, `UNKNOWN`, `WAIVED` and `N/A`
+   remain (a stub left open in step 1 is reported with them). Then report the
+   `[owner]` lines to the human verbatim, each with its fix as the line gives
+   it, and end there. The usual ones on a new repo:
+   - the `CLAUDE_CODE_OAUTH_TOKEN` secret, without which the `review` check
+     goes green having reviewed nothing. The human generates it
+     (`claude setup-token` in a terminal, then `gh secret set`): never ask for
+     the token in the session. `.github/workflows/claude-review.yml` is
+     sweap-managed; do not hand-edit it. Its seams are `RUNNER_LABELS` (repo
+     variable, a JSON array — use the full label fence, e.g.
+     `["self-hosted","general"]`, not a single label), `CLAUDE_REVIEWER_LOGIN`
      (repo variable, this repo's `<slug>[bot]` if the reviewer posts under a
      custom GitHub App), and a `review.focus` line in CLAUDE.md's
      `## sweap config` block for project-specific review priorities.
-   - Write the first milestone with `/sweap:roadmap` (one file per item under
-     `roadmap/`; the `ROADMAP.md` index lists milestones only).
+   - committing and merging the scaffold's files. Nothing else is needed for
+     the required check after that: the next session start sets it.
+   A fact the owner decides not to satisfy is recorded in the config block as
+   `setup.waive: <fact> — <reason>`; the check then prints it as `WAIVED` with
+   the reason on every run.
 
 Do not commit — leave the scaffolded files staged-or-unstaged for the human to
 review, since CI and verify commands are stack-specific and must be filled in

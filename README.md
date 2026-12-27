@@ -52,7 +52,7 @@ Install sweap in your current project:
 /sweap:init
 ```
 
-This initializes the agentic-dev loop, enabling per-feature isolation and automated gating.
+This initializes the agentic-dev loop, enabling per-feature isolation and automated gating. It ends with `sweap-setup check`, which lists what is still left and whether it is yours or the session's to do.
 
 ### Alerts on your phone (optional)
 
@@ -99,11 +99,16 @@ PATH, so a session (and you, in a session's terminal) can run these by name:
 | `sweap-playbook` / `sweap-playbook --run-core` | The playbook's path — the project's vendored `docs/agentic-loop-playbook.md` when it has one, else the installed plugin's — or its Run core (the top of the file down to `run-core:end`); what run agents read instead of searching the disk for it |
 | `sweap-frontier` | The runnable `todo` items in drain order, as JSON (what `/sweap:run` picks from, recomputed before every item) |
 | `sweap-fleet` | Can the self-hosted runner fleet run this repo's CI (`ok` / `fleet-down` / `unknown`, with the missing label sets and runner versions retiring within a week), as JSON. Exit 1 on `fleet-down` |
+| `sweap-setup check [--offline]` | One line per setup fact (scaffolded files, managed files against the plugin and against the default branch, allowlist, `verify.*`, unfilled stubs, CI scripts, required check, `GITHUB_TOKEN`, review secret, plugin version): `PASS` / `FAIL` / `WARN` / `UNKNOWN` / `WAIVED` / `N/A`, each `FAIL` tagged `[agent]` or `[owner]`. Exit 1 only on a `FAIL`; a network failure is `UNKNOWN`. `setup.waive: <fact> — <reason>` in the sweap config prints a fact as `WAIVED` |
+| `sweap-setup github` | Makes `audit-gate` a required check pinned to the GitHub Actions app, in one ruleset sweap owns, where GitHub allows it (the repo comes from `origin`); `N/A` on a private Free repo, `DEFERRED` until `audit-gate.yml` is on `main`. It records its outcome, and the next session start after the scaffold PR merges runs it again by itself, so the check is set automatically. Also reports whether the default `GITHUB_TOKEN` is read-only. Exit 0 PASS / N/A / DEFERRED / WAIVED, 1 FAIL, 2 UNKNOWN |
 
-Add **`Bash(sweap-merge:*)`** to your project's `.claude/settings.json`
-`permissions.allow` (and the other three if they should run unprompted).
-Without it the driver prompts while `Bash(gh pr merge:*)` does not, and every
-run routes around the driver. These are the plugin's only model-facing entry
+The scaffold allowlists every sweap command (these, plus `sweap-product-check`
+and the demo skill's `sweap-film`) as `Bash(<name>:*)` in your
+project's `.claude/settings.json` `permissions.allow`, merging into what is
+there and never removing anything. A command with a deny or ask rule of yours
+is left alone, which is how you keep one prompted. Without the rule the driver
+prompts while `Bash(gh pr merge:*)` does not, and a run routes around the
+driver; a headless session denies it outright. These are the plugin's only model-facing entry
 points: `${CLAUDE_PLUGIN_ROOT}` is exported for *hook* execution only and is
 unset in a model-issued Bash call, so it cannot be used in a launch line.
 

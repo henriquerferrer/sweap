@@ -41,9 +41,12 @@ mk_fixture() { # mk_fixture <dir> ; creates <dir>/proj and <dir>/plugin
   for s in audit-gate roadmap-lint ci-lane; do
     printf '#!/usr/bin/env bash\necho %s\n' "$s" > "$d/plugin/hooks/$s.sh"
   done
+  # The scaffold finds its plugin root from its OWN path (0.60.0), so the
+  # fixture plugin carries its own copy of the script under test.
+  cp "$SCAFFOLD" "$d/plugin/hooks/scaffold.sh"
 }
 run_scaffold() { # run_scaffold <fixture-dir> [json-payload]
-  CLAUDE_PROJECT_DIR="$1/proj" CLAUDE_PLUGIN_ROOT="$1/plugin" bash "$SCAFFOLD" <<< "${2:-}" 2>/dev/null
+  CLAUDE_PROJECT_DIR="$1/proj" CLAUDE_PLUGIN_ROOT="$1/plugin" bash "$1/plugin/hooks/scaffold.sh" <<< "${2:-}" 2>/dev/null
 }
 snapshot() { # snapshot <fixture-dir> <snap-dir>
   rm -rf "$2"; mkdir -p "$2"
@@ -229,6 +232,9 @@ want "m: rule appears exactly once" "1" "$(grep -cF '.claude/sweap-merge/' "$M/p
 # prove the heal reaches a repo scaffolded long before this rule existed.
 KEY='CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP'
 REAL_JQ="$(command -v jq)"
+ALLOW_NAMES="$(bash "$SCAFFOLD" --print-allowlist | tr '\n' ' ' | sed 's/ $//')"
+ALLOW_RULES="$(for n in $ALLOW_NAMES; do printf 'Bash(%s:*) ' "$n"; done | sed 's/ $//')"
+ALLOW_JSON="$(for n in $ALLOW_NAMES; do printf 'Bash(%s:*)\n' "$n"; done | jq -R . | jq -sc .)"
 settings_of() { printf '%s/proj/.claude/settings.json' "$1"; }
 is_json() { jq -e . "$1" >/dev/null 2>&1; }
 # `command -v` consults bash's hash table, which by now holds jq's real path, so
@@ -247,7 +253,8 @@ out="$(run_scaffold "$S1" '{"source":"startup"}')"
 ok   "s1: settings.json created" test -f "$(settings_of "$S1")"
 ok   "s1: it is valid JSON" is_json "$(settings_of "$S1")"
 want "s1: the key is set to 1" '1' "$(jq -r --arg k "$KEY" '.env[$k]' "$(settings_of "$S1")")"
-want "s1: nothing else was invented" 'env' "$(jq -r 'keys | join(",")' "$(settings_of "$S1")")"
+want "s1: nothing else was invented (env + the allowlist)" 'env,permissions' "$(jq -r 'keys | join(",")' "$(settings_of "$S1")")"
+want "s1: the allowlist is every sweap command, as Bash(<name>:*)" "$ALLOW_RULES" "$(jq -r '.permissions.allow | join(" ")' "$(settings_of "$S1")")"
 want "s1: a file we CREATE gets mode 644" 644 "$(mode_of "$(settings_of "$S1")")"
 ok   "s1: announced by key name" grep -q "env\.$KEY" <<<"$out"
 # Discriminating: the gitignore heal's message also contains "commit it", so
@@ -282,10 +289,16 @@ S3="$WORK/s3"; mk_fixture "$S3"
 seed_settings "$S3" <<JSON
 {"env":{"$KEY":"0"},"model":"opus"}
 JSON
+out="$(run_scaffold "$S3" '{"source":"startup"}')"
+want "s3: an explicit 0 is left as it is" '0' "$(jq -r --arg k "$KEY" '.env[$k]' "$(settings_of "$S3")")"
+want "s3: the other key survives" 'opus' "$(jq -r '.model' "$(settings_of "$S3")")"
+want "s3: the allowlist is still added beside it" "$ALLOW_RULES" "$(jq -r '.permissions.allow | join(" ")' "$(settings_of "$S3")")"
+ok   "s3: and nothing is announced about the env key" test "$(grep -c "$KEY" <<<"$out")" -eq 0
+# ...and with the allowlist complete too, the file is left byte-identical.
 cp "$(settings_of "$S3")" "$WORK/s3.before"
 out="$(run_scaffold "$S3" '{"source":"startup"}')"
-ok   "s3: an explicit 0 is left byte-identical" cmp -s "$(settings_of "$S3")" "$WORK/s3.before"
-ok   "s3: and nothing is announced about settings" test "$(grep -c "$KEY" <<<"$out")" -eq 0
+ok   "s3: a complete file is left byte-identical" cmp -s "$(settings_of "$S3")" "$WORK/s3.before"
+want "s3: and the run is silent" "" "$out"
 
 # s4. the four "cannot parse / wrong shape" causes must be told apart -----------
 # The first cut said "could not be parsed as JSON" for all of them; three are
@@ -443,7 +456,7 @@ ok "s14: it says the file uses CRLF" grep -q 'uses CRLF line endings' <<<"$out"
 
 # s15. INDENTATION is matched, so the diff is the added key and nothing else ---
 S15A="$WORK/s15a"; mk_fixture "$S15A"
-printf '{\n    "enabledPlugins": {\n        "sweap@sweap": true\n    },\n    "env": {\n        "OTHER": "x"\n    }\n}\n' | seed_settings "$S15A"
+jq -n --indent 4 --argjson a "$ALLOW_JSON" '{enabledPlugins: {"sweap@sweap": true}, permissions: {allow: $a}, env: {OTHER: "x"}}' | seed_settings "$S15A"
 cp "$(settings_of "$S15A")" "$WORK/s15a.before"
 run_scaffold "$S15A" '{"source":"startup"}' >/dev/null
 want "s15a: a 4-space file stays 4-space" '4sp' "$(first_indent "$(settings_of "$S15A")")"
@@ -451,20 +464,20 @@ ok   "s15a: the diff is the added key, not the whole file" test "$(diff_lines "$
 want "s15a: and the key landed" '1' "$(jq -r --arg k "$KEY" '.env[$k]' "$(settings_of "$S15A")")"
 
 S15B="$WORK/s15b"; mk_fixture "$S15B"
-printf '{\n\t"env": {\n\t\t"OTHER": "x"\n\t}\n}\n' | seed_settings "$S15B"
+jq -n --tab --argjson a "$ALLOW_JSON" '{permissions: {allow: $a}, env: {OTHER: "x"}}' | seed_settings "$S15B"
 cp "$(settings_of "$S15B")" "$WORK/s15b.before"
 run_scaffold "$S15B" '{"source":"startup"}' >/dev/null
 want "s15b: a tab-indented file stays tab-indented" 'tab' "$(first_indent "$(settings_of "$S15B")")"
 ok   "s15b: the diff is the added key, not the whole file" test "$(diff_lines "$WORK/s15b.before" "$(settings_of "$S15B")")" -le 3
 
 S15C="$WORK/s15c"; mk_fixture "$S15C"
-printf '{"env":{"OTHER":"x"}}\n' | seed_settings "$S15C"
+jq -nc --argjson a "$ALLOW_JSON" '{permissions: {allow: $a}, env: {OTHER: "x"}}' | seed_settings "$S15C"
 run_scaffold "$S15C" '{"source":"startup"}' >/dev/null
 want "s15c: a one-line file stays one line" 1 "$(wc -l < "$(settings_of "$S15C")" | tr -d ' ')"
 want "s15c: and the key landed" '1' "$(jq -r --arg k "$KEY" '.env[$k]' "$(settings_of "$S15C")")"
 
 S15D="$WORK/s15d"; mk_fixture "$S15D"
-printf '{\n  "env": {\n    "OTHER": "x"\n  }\n}\n' | seed_settings "$S15D"
+jq -n --indent 2 --argjson a "$ALLOW_JSON" '{permissions: {allow: $a}, env: {OTHER: "x"}}' | seed_settings "$S15D"
 cp "$(settings_of "$S15D")" "$WORK/s15d.before"
 run_scaffold "$S15D" '{"source":"startup"}' >/dev/null
 want "s15d: a 2-space file stays 2-space" '2sp' "$(first_indent "$(settings_of "$S15D")")"
@@ -554,6 +567,219 @@ ok   "o2: the prompt reads review.focus" grep -q 'review.focus' "$RT"
 ok   "o2: the reviewer step is addressable for its transcript" grep -q 'id: reviewer' "$RT"
 ok   "o2: the transcript uploads even on failure" grep -q "if: always() && steps.token.outputs.present == 'true'" "$RT"
 
+
+# --- p. the plugin root comes from the script's own path (0.60.0) -------------
+# A model-issued Bash call has no CLAUDE_PLUGIN_ROOT, and a caller who set it
+# to a wrong version path used to get a silent no-op with 2 files created.
+REAL_ROOT="$(cd "$HERE/.." && pwd -P)"
+P1="$WORK/p1"; mkdir -p "$P1"; git -C "$P1" init -q
+out="$(env -u CLAUDE_PLUGIN_ROOT -u CLAUDE_PROJECT_DIR bash "$SCAFFOLD" <<< "{\"cwd\":\"$P1\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+want "p: init with CLAUDE_PLUGIN_ROOT unset exits 0" 0 "$rc"
+ok   "p: … and still copies the templates" test -f "$P1/justfile"
+ok   "p: … and still syncs the managed files" test -f "$P1/.github/scripts/audit-gate.sh"
+ok   "p: … and names the root it found" grep -qF "sweap init: plugin root $REAL_ROOT" <<<"$out"
+P2="$WORK/p2"; mkdir -p "$P2"; git -C "$P2" init -q
+out="$(CLAUDE_PLUGIN_ROOT=/nonexistent/sweap/0.40.0 bash "$SCAFFOLD" <<< "{\"cwd\":\"$P2\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+want "p: a WRONG CLAUDE_PLUGIN_ROOT does not stop it (exit 0)" 0 "$rc"
+ok   "p: … the templates still land" test -f "$P2/.github/workflows/ci.yml"
+ok   "p: … and init warns that the variable was ignored" grep -q 'WARN: CLAUDE_PLUGIN_ROOT is set to /nonexistent/sweap/0.40.0, which is not this script' <<<"$out"
+out="$(CLAUDE_PROJECT_DIR="$WORK/p3-missing" CLAUDE_PLUGIN_ROOT=/nonexistent bash "$SCAFFOLD" <<< '{"source":"startup"}' 2>&1)"; rc=$?
+want "p: a SessionStart never warns about the variable (fail-open, quiet)" "0:" "$rc:$out"
+# symlinked plugin dir (a dev checkout linked into place)
+ln -s "$REAL_ROOT" "$WORK/linked-plugin"
+P4="$WORK/p4"; mkdir -p "$P4"; git -C "$P4" init -q
+out="$(env -u CLAUDE_PLUGIN_ROOT bash "$WORK/linked-plugin/hooks/scaffold.sh" <<< "{\"cwd\":\"$P4\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+want "p: through a symlinked plugin dir it still finds the templates" "0:yes" "$rc:$([ -f "$P4/justfile" ] && echo yes)"
+
+# --- q. a fresh scaffold creates exactly these 14 files -----------------------
+want "q: fresh scaffold file list" \
+  ".claude/settings.json .github/scripts/audit-gate.sh .github/scripts/ci-lane.sh .github/scripts/ci-status.sh .github/scripts/ci-summary.sh .github/scripts/roadmap-lint.sh .github/workflows/audit-gate.yml .github/workflows/ci.yml .github/workflows/claude-review.yml .gitignore CLAUDE.md ROADMAP.md justfile roadmap/.gitkeep" \
+  "$(cd "$P1" && find . -type f -not -path './.git/*' | sed 's#^\./##' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+want "q: 14 files" 14 "$(cd "$P1" && find . -type f -not -path './.git/*' | wc -l | tr -d ' ')"
+ok   "q: ci-status.sh is the plugin's template, byte for byte" cmp -s "$REAL_ROOT/templates/.github/scripts/ci-status.sh" "$P1/.github/scripts/ci-status.sh"
+ok   "q: ci-summary.sh is the plugin's template, byte for byte" cmp -s "$REAL_ROOT/templates/.github/scripts/ci-summary.sh" "$P1/.github/scripts/ci-summary.sh"
+ok   "q: ci-status.sh emits the documented JSON block" bash -c "bash '$P1/.github/scripts/ci-status.sh' lint failure | sed -n '/^{/p' | jq -e '.job == \"lint\" and .status == \"failure\" and .repro == \"just ci-replay lint\" and (.annotations | type) == \"array\" and (.next_action | length) > 0' >/dev/null"
+want "q: the template sweap config ships the verify defaults" "just typecheck|just lint|just ci-local" \
+  "$(awk '/^verify\.typecheck:/{a=$2" "$3} /^verify\.lint:/{b=$2" "$3} /^verify\.e2e:/{c=$2" "$3} END{print a "|" b "|" c}' "$P1/CLAUDE.md")"
+ok   "q: ci.yml installs just in every job that runs it" test "$(grep -c 'uses: extractions/setup-just@[0-9a-f]\{40\}' "$P1/.github/workflows/ci.yml")" -eq 4
+ok   "q: no template still says the CI scripts are not shipped" test "$(grep -rl 'not shipped' "$REAL_ROOT/templates" | wc -l | tr -d ' ')" -eq 0
+# Nothing names the agentic-ci skill or convention any more (it does not exist).
+# claude-review.yml is the one exception: it is sweap-MANAGED, so editing a
+# comment in it rewrites that file in every consumer and needs a human-merged
+# .github/ PR there; it goes the next time the reviewer changes for a real reason.
+ok   "q: no template, command, README or scaffold mentions agentic-ci" test "$(grep -rl 'agentic-ci' "$REAL_ROOT/templates" "$REAL_ROOT/commands" "$REAL_ROOT/hooks/scaffold.sh" "$REAL_ROOT/../README.md" | grep -v 'templates/.github/workflows/claude-review.yml' | wc -l | tr -d ' ')" -eq 0
+# ci-status.sh runs under `if: always()` in every job: without jq it must still
+# print valid JSON and exit 0, never turn a green job red.
+NJ="$WORK/nojq-ci"; mkdir -p "$NJ"; ln -s "$(command -v bash)" "$NJ/bash"
+out="$(env PATH="$NJ" bash "$P1/.github/scripts/ci-status.sh" 'li"nt' success 2>&1)"; rc=$?
+want "q: ci-status.sh without jq exits 0" 0 "$rc"
+ok   "q: … and still prints the documented JSON block" bash -c "printf '%s\n' \"\$1\" | sed -n '/^{/p' | jq -e '.job == \"li\\\"nt\" and .status == \"success\" and .annotations == []' >/dev/null" _ "$out"
+out="$(env PATH="$NJ" bash "$P1/.github/scripts/ci-status.sh" 2>&1)"; rc=$?
+want "q: ci-status.sh with no arguments still exits 0" 0 "$rc"
+out="$(env PATH="$NJ" GITHUB_RUN_ID=1 GITHUB_REPOSITORY=o/r bash "$P1/.github/scripts/ci-summary.sh" 2>&1)"; rc=$?
+want "q: ci-summary.sh without gh/jq exits 0" 0 "$rc"
+
+# --- r. init mode is LOUD on every path, and repairs by copy-if-absent ----------
+out="$(bash "$SCAFFOLD" <<< "{\"cwd\":\"$P1\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+want "r: an in-sync re-run exits 0" 0 "$rc"
+ok   "r: … says the templates are all present" grep -q 'sweap init: templates: all [0-9]* already present, none overwritten' <<<"$out"
+ok   "r: … says the managed files are in sync, with the count" grep -q 'sweap init: managed files: all 5 in sync with the plugin' <<<"$out"
+ok   "r: … says the gitignore rules are present" grep -q 'sweap init: .gitignore: the sweap runtime ignore rules are present' <<<"$out"
+ok   "r: … says the settings are complete" grep -q 'sweap init: settings.json: env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP is set and every sweap command is allowlisted' <<<"$out"
+ok   "r: … and ends on the next step" grep -q 'sweap init: done. Next: `sweap-setup github`, then `sweap-setup check`' <<<"$out"
+ok   "r: … in plain text, not hook JSON" test "$(grep -c hookSpecificOutput <<<"$out")" -eq 0
+printf 'lint:\n    my-own-lint\n' > "$P1/justfile"
+rm -rf "$P1/.github"
+out="$(bash "$SCAFFOLD" <<< "{\"cwd\":\"$P1\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+want "r: init after .github/ was deleted exits 0" 0 "$rc"
+ok   "r: … the workflows are back" test -f "$P1/.github/workflows/ci.yml"
+ok   "r: … the managed scripts are back" test -f "$P1/.github/scripts/audit-gate.sh"
+ok   "r: … the CI scripts are back" test -f "$P1/.github/scripts/ci-status.sh"
+ok   "r: … and it says so" grep -q 'sweap init: templates: created .*\.github/workflows/ci.yml' <<<"$out"
+want "r: … an edited project file was NOT overwritten" "my-own-lint" "$(sed -n 2p "$P1/justfile" | tr -d ' ')"
+# a .gitkeep is not re-created in a directory that already exists
+rm -f "$P1/roadmap/.gitkeep"; echo '---' > "$P1/roadmap/F1.1.md"
+bash "$SCAFFOLD" <<< "{\"cwd\":\"$P1\",\"source\":\"init-command\"}" >/dev/null 2>&1
+ok   "r: no .gitkeep is added to a backlog dir that already has items" test ! -e "$P1/roadmap/.gitkeep"
+# a SessionStart in the same state stays quiet (the copy-if-absent pass is init-only)
+rm -f "$P1/.github/scripts/ci-summary.sh"
+out="$(CLAUDE_PROJECT_DIR="$P1" bash "$SCAFFOLD" <<< '{"source":"startup"}' 2>&1)"
+want "r: a SessionStart does not restore project files (fast-guard), and is silent" ":no" "$out:$([ -f "$P1/.github/scripts/ci-summary.sh" ] && echo yes || echo no)"
+# a project with its own backlog paths does not get the template's beside them
+P5="$WORK/p5"; mkdir -p "$P5/backlog"; git -C "$P5" init -q
+printf '# P\n\n## sweap config\n```\nbacklog.file:     BACKLOG.md\nbacklog.dir:      backlog/\n```\n' > "$P5/CLAUDE.md"
+bash "$SCAFFOLD" <<< "{\"cwd\":\"$P5\",\"source\":\"init-command\"}" >/dev/null 2>&1
+ok   "r: custom backlog.file: no ROADMAP.md is invented" test ! -e "$P5/ROADMAP.md"
+ok   "r: custom backlog.dir: no roadmap/ is invented" test ! -e "$P5/roadmap"
+# an empty payload in init mode is loud
+out="$(env -u CLAUDE_PROJECT_DIR bash "$SCAFFOLD" <<< '{"source":"init-command"}' 2>&1)"; rc=$?
+want "r: init with no resolvable project dir exits 1" 1 "$rc"
+ok   "r: … and says why" grep -q 'could not tell which folder to scaffold' <<<"$out"
+
+# --- r2. init mode exits 1 on a REAL failure, 0 on an owner's deliberate refusal --
+if [ "$AM_ROOT" = "1" ]; then
+  echo "  SKIP  r2: running as root, permission bits are not enforced"
+else
+  R2="$WORK/r2"; mkdir -p "$R2"; git -C "$R2" init -q
+  bash "$SCAFFOLD" <<< "{\"cwd\":\"$R2\",\"source\":\"init-command\"}" >/dev/null 2>&1
+  # a template copy that fails
+  rm -f "$R2/.github/scripts/ci-status.sh"; chmod 555 "$R2/.github/scripts"
+  out="$(bash "$SCAFFOLD" <<< "{\"cwd\":\"$R2\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+  want "r2: a failed template copy exits 1" 1 "$rc"
+  ok   "r2: … and names the file" grep -q 'sweap init: templates: FAILED to create .github/scripts/ci-status.sh' <<<"$out"
+  # a managed sync that fails (drifted file, unwritable dir)
+  chmod 755 "$R2/.github/scripts"; cp "$REAL_ROOT/templates/.github/scripts/ci-status.sh" "$R2/.github/scripts/"
+  chmod 644 "$R2/.github/scripts/audit-gate.sh"; echo tampered >> "$R2/.github/scripts/audit-gate.sh"; chmod 444 "$R2/.github/scripts/audit-gate.sh"
+  out="$(bash "$SCAFFOLD" <<< "{\"cwd\":\"$R2\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+  want "r2: a failed managed sync exits 1" 1 "$rc"
+  ok   "r2: … and names the file" grep -q 'sweap init: managed files: FAILED to write .github/scripts/audit-gate.sh' <<<"$out"
+  chmod 755 "$R2/.github/scripts/audit-gate.sh"
+  bash "$SCAFFOLD" <<< "{\"cwd\":\"$R2\",\"source\":\"init-command\"}" >/dev/null 2>&1
+  # an unwritable settings file
+  jq '.permissions.allow |= map(select(. != "Bash(sweap-setup:*)"))' "$R2/.claude/settings.json" > "$R2/s.tmp" && mv "$R2/s.tmp" "$R2/.claude/settings.json"; chmod 444 "$R2/.claude/settings.json"
+  out="$(bash "$SCAFFOLD" <<< "{\"cwd\":\"$R2\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+  want "r2: an unwritable settings file exits 1" 1 "$rc"
+  ok   "r2: … with a FAILED settings line" grep -q 'sweap init: settings.json: FAILED (blocked-readonly)' <<<"$out"
+  chmod 644 "$R2/.claude/settings.json"
+  # an unwritable .gitignore missing a rule
+  sed -i.bak '/sweap-run.md/d' "$R2/.gitignore"; rm -f "$R2/.gitignore.bak"; chmod 444 "$R2/.gitignore"
+  out="$(bash "$SCAFFOLD" <<< "{\"cwd\":\"$R2\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+  want "r2: an unwritable .gitignore exits 1" 1 "$rc"
+  ok   "r2: … with a FAILED gitignore line" grep -q 'sweap init: .gitignore: FAILED' <<<"$out"
+  chmod 644 "$R2/.gitignore"
+  # a symlinked settings file is the owner's choice: WARN, exit 0
+  mkdir -p "$WORK/r2shared"; mv "$R2/.claude/settings.json" "$WORK/r2shared/s.json"; ln -s "$WORK/r2shared/s.json" "$R2/.claude/settings.json"
+  out="$(bash "$SCAFFOLD" <<< "{\"cwd\":\"$R2\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+  want "r2: a symlinked settings file exits 0" 0 "$rc"
+  ok   "r2: … with a WARN settings line" grep -q 'sweap init: settings.json: WARN: not edited (blocked-symlink)' <<<"$out"
+  ok   "r2: … and the link survives" test -L "$R2/.claude/settings.json"
+  # a CRLF one too
+  rm "$R2/.claude/settings.json"; printf '{\r\n  "env": {}\r\n}\r\n' > "$R2/.claude/settings.json"
+  out="$(bash "$SCAFFOLD" <<< "{\"cwd\":\"$R2\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+  want "r2: a CRLF settings file exits 0 with a WARN" "0:1" "$rc:$(grep -c 'WARN: not edited (blocked-crlf)' <<<"$out")"
+  printf '{"env": {' > "$R2/.claude/settings.json"
+  out="$(bash "$SCAFFOLD" <<< "{\"cwd\":\"$R2\",\"source\":\"init-command\"}" 2>&1)"; rc=$?
+  want "r2: an invalid-JSON settings file exits 0 with a WARN" "0:1" "$rc:$(grep -c 'WARN: not edited (blocked-not-json)' <<<"$out")"
+fi
+
+# --- t. the allowlist: an explicit list, pinned to bin/ ------------------------
+BIN_NAMES="$(for f in "$REAL_ROOT"/bin/*; do [ -f "$f" ] && [ -x "$f" ] && basename "$f"; done | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+want "t: the allowlist equals the executables in bin/ (a new binary is a reviewed decision)" "$BIN_NAMES" "$(printf '%s\n' $ALLOW_NAMES | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+ok   "t: the list is written out in scaffold.sh, never a directory scan" grep -q '^sweap_allow_cmds="sweap-' "$SCAFFOLD"
+
+# t1. merge only: existing entries kept in place, missing ones appended
+T1="$WORK/t1"; mk_fixture "$T1"
+seed_settings "$T1" <<'JSON'
+{
+  "permissions": {
+    "allow": ["Bash(just test:*)", "Bash(sweap-usage-tap:*)", "Bash(sweap-merge *)"],
+    "deny": ["Bash(sweap-film:*)"],
+    "ask": ["Bash(sweap-setup github)"],
+    "defaultMode": "auto"
+  },
+  "env": { "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP": "1" }
+}
+JSON
+out="$(run_scaffold "$T1" '{"source":"startup"}')"
+AL="$(jq -r '.permissions.allow | join(" ")' "$(settings_of "$T1")")"
+want "t1: the first three entries are untouched and first" "Bash(just test:*) Bash(sweap-usage-tap:*) Bash(sweap-merge *)" "$(jq -r '.permissions.allow[0:3] | join(" ")' "$(settings_of "$T1")")"
+ok   "t1: a stale rule for a command sweap no longer ships is kept" grep -qF 'Bash(sweap-usage-tap:*)' <<<"$AL"
+ok   "t1: \`Bash(sweap-merge *)\` already counts: no second sweap-merge rule" test "$(grep -o 'sweap-merge' <<<"$AL" | wc -l | tr -d ' ')" -eq 1
+ok   "t1: a deny rule opts sweap-film out" test "$(grep -c 'sweap-film' <<<"$AL")" -eq 0
+ok   "t1: an ask rule opts sweap-setup out" test "$(grep -c 'sweap-setup' <<<"$AL")" -eq 0
+ok   "t1: the missing names were appended" grep -qF 'Bash(sweap-fleet:*)' <<<"$AL"
+want "t1: deny survives" 'Bash(sweap-film:*)' "$(jq -r '.permissions.deny | join(" ")' "$(settings_of "$T1")")"
+want "t1: ask survives" 'Bash(sweap-setup github)' "$(jq -r '.permissions.ask | join(" ")' "$(settings_of "$T1")")"
+want "t1: defaultMode survives" 'auto' "$(jq -r '.permissions.defaultMode' "$(settings_of "$T1")")"
+ok   "t1: the announcement names what it added" grep -q 'added sweap-fleet, sweap-frontier, .* to permissions.allow' <<<"$out"
+ok   "t1: … and what it left alone, and why" grep -q 'Left alone because a deny or ask rule names them: sweap-film, sweap-setup' <<<"$out"
+ok   "t1: … and does not claim to have added the env key" test "$(grep -c "added the key env" <<<"$out")" -eq 0
+cp "$(settings_of "$T1")" "$WORK/t1.before"
+out="$(run_scaffold "$T1" '{"source":"startup"}')"
+ok   "t1: the second session leaves it byte-identical" cmp -s "$(settings_of "$T1")" "$WORK/t1.before"
+want "t1: … and is silent (opt-outs are not re-announced every session)" "" "$out"
+out="$(run_scaffold "$T1" '{"source":"init-command"}')"
+ok   "t1: init mode still names the opt-outs" grep -q 'Left alone (a deny or ask rule names them): sweap-film, sweap-setup' <<<"$out"
+
+# t2. a deny/ask rule in settings.local.json opts out too (that file is only read)
+T2="$WORK/t2"; mk_fixture "$T2"
+printf '{"env":{"%s":"1"}}\n' "$KEY" | seed_settings "$T2"
+printf '{"permissions":{"deny":["Bash(sweap-merge:*)"]}}\n' > "$T2/proj/.claude/settings.local.json"
+cp "$T2/proj/.claude/settings.local.json" "$WORK/t2.local"
+run_scaffold "$T2" '{"source":"startup"}' >/dev/null
+ok   "t2: a local deny keeps sweap-merge out of the shared file" test "$(jq -r '.permissions.allow | join(" ")' "$(settings_of "$T2")" | grep -c 'sweap-merge')" -eq 0
+ok   "t2: settings.local.json is never written" cmp -s "$T2/proj/.claude/settings.local.json" "$WORK/t2.local"
+
+# t2b. an ALLOW rule in settings.local.json counts as present: a personal rule
+# is never copied into the shared, committed settings.json (check agrees)
+T2B="$WORK/t2b"; mk_fixture "$T2B"
+printf '{"env":{"%s":"1"}}\n' "$KEY" | seed_settings "$T2B"
+printf '{"permissions":{"allow":["Bash(sweap-merge:*)", "Bash(sweap-film *)"]}}\n' > "$T2B/proj/.claude/settings.local.json"
+run_scaffold "$T2B" '{"source":"startup"}' >/dev/null
+AL2="$(jq -r '.permissions.allow | join(" ")' "$(settings_of "$T2B")")"
+ok   "t2b: a local allow for sweap-merge is not copied into settings.json" test "$(grep -c 'sweap-merge' <<<"$AL2")" -eq 0
+ok   "t2b: … nor the \`Bash(x *)\` form" test "$(grep -c 'sweap-film' <<<"$AL2")" -eq 0
+ok   "t2b: the other commands are still added" grep -qF 'Bash(sweap-fleet:*)' <<<"$AL2"
+want "t2b: --settings-state agrees: nothing missing now" "unchanged" "$(bash "$T2B/plugin/hooks/scaffold.sh" --settings-state "$T2B/proj" | cut -d'|' -f1)"
+
+# t3. shape bails for permissions
+check_bail "t3a(permissions=string)" t3a '{"permissions":"all"}'            'permissions.. is string rather than an object, so sweap changed nothing — merging rules'
+check_bail "t3b(allow=object)"       t3b '{"permissions":{"allow":{"a":1}}}' 'one of permissions.allow / deny / ask is not an array'
+
+# --- u. the helper modes sweap-setup reads --------------------------------------
+U="$WORK/u"; mk_fixture "$U"; run_scaffold "$U" '{"source":"startup"}' >/dev/null
+ok   "u: --stamp prints exactly what the sync writes (one stamp implementation)" \
+  cmp -s <(bash "$U/plugin/hooks/scaffold.sh" --stamp "$U/plugin/hooks/ci-lane.sh" .github/scripts/ci-lane.sh) "$U/proj/.github/scripts/ci-lane.sh"
+want "u: --managed-list names the 5 managed files" 5 "$(bash "$U/plugin/hooks/scaffold.sh" --managed-list "$U/proj" | wc -l | tr -d ' ')"
+mkdir -p "$U/plugin/playbook" "$U/proj/docs"; echo '# PB' > "$U/plugin/playbook/agentic-loop-playbook.md"; echo old > "$U/proj/docs/agentic-loop-playbook.md"
+ok   "u: … plus the playbook only when the project vendors one" bash -c "bash '$U/plugin/hooks/scaffold.sh' --managed-list '$U/proj' | grep 'docs/agentic-loop-playbook.md' >/dev/null"
+UD="$WORK/u-dry"; mkdir -p "$UD"; git -C "$UD" init -q
+want "u: --settings-state on a project with no .claude/ says would-create" "would-create" "$(bash "$SCAFFOLD" --settings-state "$UD" | cut -d'|' -f1)"
+ok   "u: … and creates nothing (it is read-only)" test ! -e "$UD/.claude"
+printf '{"env": "inherit"}\n' > "$WORK/u-env.json"; mkdir -p "$UD/.claude"; cp "$WORK/u-env.json" "$UD/.claude/settings.json"
+want "u: --settings-state reports the scaffold's own refusal" "blocked-env-shape|string" "$(bash "$SCAFFOLD" --settings-state "$UD" | cut -d'|' -f1-2)"
+ok   "u: … and leaves the file as it was" cmp -s "$UD/.claude/settings.json" "$WORK/u-env.json"
+want "u: helper modes read no stdin and write nothing" "" "$(cd "$U/proj" && git status --porcelain --ignored -- docs 2>/dev/null | grep -v '^??\|^!!' )"
 
 # A folder that is not a git repo: a session start stays silent, /sweap:init says why nothing happened.
 NG="$WORK/nogit"; mk_fixture "$NG"; rm -rf "$NG/proj/.git"

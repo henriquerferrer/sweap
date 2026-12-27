@@ -1,0 +1,960 @@
+// sweap-setup.test.mjs — `sweap-setup check` and `sweap-setup github` against
+// real git repos and a fake `gh` on PATH. Nothing here talks to GitHub.
+// Run: node --test plugin/tools/sweap-setup.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, chmodSync, mkdirSync, symlinkSync, existsSync, realpathSync, readdirSync, utimesSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname, basename } from "node:path";
+import { fileURLToPath } from "node:url";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  parseOrigin, parseSweapConfig, justfileStubs, ciYmlStubs, compareVersions, allowPresent, optedOut,
+  rulesetBody, RULESET_NAME, runCheck, runGithub, makeGh,
+} from "./sweap-setup.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const PLUGIN = join(HERE, "..");
+const SCAFFOLD = join(PLUGIN, "hooks", "scaffold.sh");
+const BIN = join(PLUGIN, "bin", "sweap-setup");
+
+const tmp = (p) => realpathSync(mkdtempSync(join(tmpdir(), p)));
+const sh = (cwd, cmd, args) => execFileSync(cmd, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const git = (cwd, ...args) => sh(cwd, "git", ["-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args]);
+
+// --- the fake gh -----------------------------------------------------------------
+// Routes are "METHOD path" (query string dropped) -> {status, body} or a list of
+// them (the Nth call to that route gets the Nth entry, the last one repeats).
+// An unrouted call is a 404, which is what GitHub says for an absent resource.
+// `network: true` (global or per route) fails like a dead connection; `hang`
+// sleeps 30 s, `delayMs` sleeps that long first; `pages` answers a
+// --paginate --slurp call with those pages.
+const FAKE = `#!/usr/bin/env node
+const fs = require("fs");
+const fx = JSON.parse(fs.readFileSync(process.env.FAKE_GH_FX, "utf8"));
+const a = process.argv.slice(2);
+if (a[0] !== "api") { process.stderr.write("unexpected gh " + a.join(" ") + "\\n"); process.exit(1); }
+let method = "GET", path = null, input = null;
+for (let i = 1; i < a.length; i++) {
+  if (a[i] === "-X" || a[i] === "--method") method = a[++i];
+  else if (a[i] === "--input") input = a[++i];
+  else if (a[i] === "-H") i++;
+  else if (path === null) path = a[i];
+}
+const body = input === "-" ? fs.readFileSync(0, "utf8") : null;
+const log = process.env.FAKE_GH_LOG;
+const prior = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\\n").filter(Boolean).map(JSON.parse) : [];
+fs.appendFileSync(log, JSON.stringify({ method, path, body }) + "\\n");
+const key = method + " " + path.split("?")[0];
+let r = (fx.routes || {})[key];
+if (Array.isArray(r)) { const n = prior.filter((p) => p.method + " " + p.path.split("?")[0] === key).length; r = r[Math.min(n, r.length - 1)]; }
+if (fx.hang || (r && r.hang)) require("child_process").execSync("sleep 30");
+if (fx.delayMs || (r && r.delayMs)) require("child_process").execSync("sleep " + ((fx.delayMs || r.delayMs) / 1000));
+if (fx.network || (r && r.network)) { process.stderr.write("error connecting to api.github.com\\ncheck your internet connection or https://githubstatus.com\\n"); process.exit(1); }
+if (!r) r = { status: 404, body: { message: "Not Found" } };
+const slurp = a.includes("--slurp");
+const out = slurp && r.pages ? JSON.stringify(r.pages) : JSON.stringify(slurp && r.status < 300 ? [r.body === undefined ? [] : r.body] : (r.body === undefined ? {} : r.body));
+if (r.status >= 200 && r.status < 300) { process.stdout.write(out); process.exit(0); }
+process.stdout.write(out);
+process.stderr.write("gh: " + ((r.body && r.body.message) || "error") + " (HTTP " + r.status + ")\\n");
+process.exit(1);
+`;
+
+function fakeGh(routes, extra = {}) {
+  const dir = tmp("fakegh-");
+  writeFileSync(join(dir, "gh"), FAKE); chmodSync(join(dir, "gh"), 0o755);
+  writeFileSync(join(dir, "fx.json"), JSON.stringify({ routes, ...extra }));
+  process.env.FAKE_GH_FX = join(dir, "fx.json");
+  process.env.FAKE_GH_LOG = join(dir, "log.jsonl");
+  const calls = () => (existsSync(join(dir, "log.jsonl")) ? readFileSync(join(dir, "log.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+  return { gh: makeGh({ bin: join(dir, "gh") }), calls, bin: join(dir, "gh"), dir };
+}
+const writes = (calls) => calls().filter((c) => c.method !== "GET");
+
+const OK = (body) => ({ status: 200, body });
+const repoInfo = (over = {}) => ({ full_name: "me/proj", private: false, visibility: "public", default_branch: "main", fork: false, owner: { login: "me", type: "User" }, permissions: { admin: true, push: true, pull: true }, ...over });
+const pinned = (id = 7) => ({ type: "required_status_checks", ruleset_source_type: "Repository", ruleset_source: "me/proj", ruleset_id: id, parameters: { strict_required_status_checks_policy: false, required_status_checks: [{ context: "audit-gate", integration_id: 15368 }] } });
+
+function bareRepo(origin = "git@github.com:me/proj.git") {
+  const d = tmp("setup-repo-");
+  git(d, "init", "-q", "-b", "main");
+  if (origin) git(d, "remote", "add", "origin", origin);
+  return d;
+}
+
+// A project scaffolded by the REAL scaffold, then filled in the way a session
+// does it, so the stub checks are tested against the real template text.
+function filledProject({ fill = true, commit = true } = {}) {
+  const d = bareRepo();
+  const out = spawnSync("bash", [SCAFFOLD], { input: JSON.stringify({ cwd: d, source: "init-command" }), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: d } });
+  assert.equal(out.status, 0, `scaffold failed: ${out.stdout}${out.stderr}`);
+  if (fill) {
+    const jf = join(d, "justfile");
+    const real = { lint: "pnpm exec eslint .", typecheck: "pnpm exec tsc --noEmit", test: "pnpm exec vitest run {{ args }}", e2e: "pnpm exec playwright test {{ args }}" };
+    writeFileSync(jf, readFileSync(jf, "utf8").replace(/^(\s+)echo "(\w+): <fill in for your stack>" && exit 1$/gm, (m, ind, name) => ind + real[name]));
+    const ci = join(d, ".github", "workflows", "ci.yml");
+    writeFileSync(ci, readFileSync(ci, "utf8")
+      .replace(/echo "TODO: install toolchain for your stack" && exit 1/g, "corepack enable && pnpm install --frozen-lockfile")
+      .replace(/echo "TODO: install e2e prerequisites for your stack" && exit 1/g, "pnpm exec playwright install --with-deps chromium")
+      .replace(/path: "<fill in for your stack>"/, 'path: "e2e/report/"'));
+  }
+  if (commit) {
+    git(d, "add", "-A"); git(d, "commit", "-q", "-m", "scaffold");
+    git(d, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(d, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  }
+  return d;
+}
+
+const pluginsDir = (version) => {
+  const d = tmp("plugins-");
+  const mk = join(d, "marketplaces", "sweap");
+  mkdirSync(join(mk, ".claude-plugin"), { recursive: true });
+  mkdirSync(join(mk, "plugin", ".claude-plugin"), { recursive: true });
+  writeFileSync(join(mk, ".claude-plugin", "marketplace.json"), JSON.stringify({ name: "sweap", plugins: [{ name: "sweap", source: "./plugin" }] }));
+  writeFileSync(join(mk, "plugin", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "sweap", version }));
+  writeFileSync(join(d, "known_marketplaces.json"), JSON.stringify({ sweap: { source: { source: "github", repo: "example/sweap" }, installLocation: mk } }));
+  return d;
+};
+const INSTALLED = JSON.parse(readFileSync(join(PLUGIN, ".claude-plugin", "plugin.json"), "utf8")).version;
+const lineOf = (r, fact) => r.lines.find((l) => new RegExp(`^\\S+\\s+${fact}( \\[\\w+\\])?:`).test(l)) || "";
+const stateOf = (r, fact) => lineOf(r, fact).split(/\s+/)[0];
+
+// --- pure ------------------------------------------------------------------------
+
+test("parseOrigin reads ssh, scp-like and https remotes, and refuses junk", () => {
+  assert.deepEqual(parseOrigin("git@github.com:me/proj.git"), { host: "github.com", owner: "me", repo: "proj" });
+  assert.deepEqual(parseOrigin("https://github.com/me/proj"), { host: "github.com", owner: "me", repo: "proj" });
+  assert.deepEqual(parseOrigin("https://x-access-token:abc@github.com/me/proj.git"), { host: "github.com", owner: "me", repo: "proj" });
+  assert.deepEqual(parseOrigin("ssh://git@github.com/me/proj.git"), { host: "github.com", owner: "me", repo: "proj" });
+  assert.equal(parseOrigin("git@ghe.example.com:me/proj.git").host, "ghe.example.com");
+  assert.equal(parseOrigin("/srv/git/proj.git"), null);
+});
+
+test("parseSweapConfig: values, inline comments, waivers, and a reason-less waiver rejected", () => {
+  const md = "# p\n\n## sweap config (read by pipeline commands)\n```\nverify.lint:      just lint   # a comment\nreview.focus:     # only a comment\nsetup.waive: review-secret — no reviewer on this repo\nsetup.waive: token-permissions\nsetup.waive: plugin-version — <reason>\n# verify.e2e: commented out\n```\n";
+  const c = parseSweapConfig(md);
+  assert.equal(c.values.get("verify.lint"), "just lint");
+  assert.equal(c.values.get("review.focus"), "");
+  assert.equal(c.values.has("verify.e2e"), false);
+  assert.deepEqual(c.waivers, [{ fact: "review-secret", reason: "no reviewer on this repo" }]);
+  assert.equal(c.badWaivers.length, 2);
+});
+
+test("stub detection matches the REAL templates' executable stubs and nothing else", () => {
+  const jf = readFileSync(join(PLUGIN, "templates", "justfile"), "utf8");
+  assert.deepEqual(justfileStubs(jf), ["lint", "typecheck", "test", "e2e"], "services-up/-down echo without exit 1: optional, not counted");
+  const ci = readFileSync(join(PLUGIN, "templates", ".github", "workflows", "ci.yml"), "utf8");
+  assert.ok(ciYmlStubs(ci).length >= 5, "toolchain x4, e2e prerequisites, artifact path");
+  assert.deepEqual(ciYmlStubs("# <fill in for your stack>: comment only\n      # TODO: install toolchain for your stack\nrun: just lint\n"), []);
+  assert.deepEqual(justfileStubs("# echo \"x: <fill in for your stack>\" && exit 1\nlint:\n    pnpm lint\n"), []);
+});
+
+test("compareVersions orders numerically, not as strings", () => {
+  assert.equal(compareVersions("0.60.0", "0.9.9"), 1);
+  assert.equal(compareVersions("0.59.0", "0.60.0"), -1);
+  assert.equal(compareVersions("1.0.0", "1.0"), 0);
+});
+
+test("allowlist matching: `:*` and ` *` count; deny/ask on the bare name opt out; a longer name does not", () => {
+  assert.ok(allowPresent(["Bash(sweap-merge:*)"], "sweap-merge"));
+  assert.ok(allowPresent(["Bash(sweap-merge *)"], "sweap-merge"));
+  assert.ok(!allowPresent(["Bash(sweap-merge)"], "sweap-merge"));
+  assert.ok(optedOut(["Bash(sweap-merge watch:*)"], "sweap-merge"));
+  assert.ok(optedOut(["Bash(sweap-merge)"], "sweap-merge"));
+  assert.ok(!optedOut(["Bash(sweap-merge-other:*)"], "sweap-merge"));
+});
+
+test("the ruleset body: one required check, audit-gate from the Actions app, on main, no review rule, not strict", () => {
+  const b = rulesetBody();
+  assert.equal(b.name, RULESET_NAME);
+  assert.equal(b.enforcement, "active");
+  assert.deepEqual(b.conditions.ref_name.include, ["refs/heads/main"]);
+  assert.deepEqual(b.rules.map((r) => r.type), ["required_status_checks"]);
+  assert.deepEqual(b.rules[0].parameters.required_status_checks, [{ context: "audit-gate", integration_id: 15368 }]);
+  assert.equal(b.rules[0].parameters.strict_required_status_checks_policy, false);
+  assert.deepEqual(b.bypass_actors, []);
+});
+
+// --- github ----------------------------------------------------------------------
+
+const publicRoutes = (over = {}) => ({
+  "GET repos/me/proj": OK(repoInfo()),
+  "GET repos/me/proj/rules/branches/main": [OK([]), OK([pinned(7)])],
+  "GET repos/me/proj/contents/.github/workflows/audit-gate.yml": OK({ name: "audit-gate.yml" }),
+  "GET repos/me/proj/rulesets": OK([]),
+  "POST repos/me/proj/rulesets": { status: 201, body: { id: 7, name: RULESET_NAME } },
+  "GET repos/me/proj/actions/permissions/workflow": OK({ default_workflow_permissions: "read", can_approve_pull_request_reviews: false }),
+  ...over,
+});
+
+test("github, public repo: creates sweap's ruleset with the fixed body, reads it back, exit 0", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes());
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0, r.lines.join("\n"));
+  assert.match(lineOf(r, "required-check"), /^PASS\s+required-check: created the ruleset "sweap: audit-gate required" \(id 7\)/);
+  assert.match(lineOf(r, "token-permissions"), /^PASS/);
+  const w = writes(f.calls);
+  assert.equal(w.length, 1);
+  assert.equal(w[0].path, "repos/me/proj/rulesets");
+  assert.deepEqual(JSON.parse(w[0].body), rulesetBody());
+  assert.equal(r.lines[0], "repo: me/proj (from git remote origin)");
+});
+
+test("github, private repo on Free: N/A with the pre-merge-gate explanation, nothing written, exit 0", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({
+    "GET repos/me/proj": OK(repoInfo({ private: true, visibility: "private" })),
+    "GET user": OK({ login: "me", plan: { name: "free" } }),
+  }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0, r.lines.join("\n"));
+  assert.match(lineOf(r, "required-check"), /^N\/A\s+required-check: me\/proj is private on GitHub Free.*pre-merge-gate\.sh.*web UI/);
+  assert.deepEqual(writes(f.calls), []);
+  assert.ok(!f.calls().some((c) => c.path.includes("/rulesets")), "the plan decided it: no rulesets probe");
+});
+
+test("github, private repo whose plan cannot be read: only the 'Upgrade to GitHub Pro' 403 means N/A", () => {
+  const d = bareRepo();
+  const org = (probe) => fakeGh(publicRoutes({
+    "GET repos/me/proj": OK(repoInfo({ private: true, owner: { login: "me", type: "Organization" } })),
+    "GET orgs/me": OK({ login: "me" }), // no plan field: not an org admin
+    "GET repos/me/proj/rulesets": probe,
+  }));
+  let f = org({ status: 403, body: { message: "Upgrade to GitHub Pro or make this repository public to enable this feature." } });
+  let r = runGithub({ cwd: d, gh: f.gh });
+  assert.match(lineOf(r, "required-check"), /^N\/A/);
+  f = org({ status: 403, body: { message: "Resource protected by organization SAML enforcement." } });
+  r = runGithub({ cwd: d, gh: f.gh });
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: .*SSO/, "an SSO 403 is not a plan answer");
+  assert.equal(r.exit, 1);
+  f = org({ status: 403, body: { message: "Resource not accessible by personal access token" } });
+  r = runGithub({ cwd: d, gh: f.gh });
+  assert.match(lineOf(r, "required-check"), /^UNKNOWN/, "a scope 403 is not a plan answer either");
+  assert.equal(r.exit, 2, "UNKNOWN with no FAIL exits 2");
+});
+
+test("github, fork clone: every call names origin's repo, never upstream's", () => {
+  const d = bareRepo("git@github.com:me/proj.git");
+  git(d, "remote", "add", "upstream", "https://github.com/them/orig.git");
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj": OK(repoInfo({ fork: true })) }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0, r.lines.join("\n"));
+  assert.ok(f.calls().length > 3);
+  assert.ok(f.calls().every((c) => c.path.startsWith("repos/me/proj")), JSON.stringify(f.calls()));
+  assert.ok(!f.calls().some((c) => c.path.includes("them/orig") || c.path.includes("{owner}")));
+});
+
+test("github, default branch not main: DEFERRED with the reason, nothing written, exit 0", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj": OK(repoInfo({ default_branch: "trunk" })), "GET repos/me/proj/rules/branches/trunk": OK([]) }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0);
+  assert.match(lineOf(r, "required-check"), /^DEFERRED\s+required-check: the default branch is trunk, and audit-gate\.yml runs on pull requests to main only/);
+  assert.deepEqual(writes(f.calls), []);
+});
+
+test("github, audit-gate.yml not on the default branch yet: DEFERRED, nothing written, exit 0", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj/contents/.github/workflows/audit-gate.yml": { status: 404, body: { message: "Not Found" } } }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0);
+  assert.match(lineOf(r, "required-check"), /^DEFERRED\s+required-check: \.github\/workflows\/audit-gate\.yml is not on main yet/);
+  assert.deepEqual(writes(f.calls), []);
+});
+
+test("github, an existing non-sweap ruleset: a separate sweap ruleset is created and theirs is never touched", () => {
+  const d = bareRepo();
+  const theirs = { id: 3, name: "main gate", target: "branch", source_type: "Repository", source: "me/proj", enforcement: "active" };
+  const f = fakeGh(publicRoutes({
+    "GET repos/me/proj/rules/branches/main": [OK([{ type: "deletion", ruleset_id: 3 }, { type: "non_fast_forward", ruleset_id: 3 }]), OK([{ type: "deletion", ruleset_id: 3 }, pinned(9)])],
+    "GET repos/me/proj/rulesets": OK([theirs]),
+    "POST repos/me/proj/rulesets": { status: 201, body: { id: 9 } },
+  }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0, r.lines.join("\n"));
+  assert.deepEqual(writes(f.calls).map((c) => `${c.method} ${c.path}`), ["POST repos/me/proj/rulesets"]);
+  assert.ok(!f.calls().some((c) => c.path.includes("rulesets/3")));
+});
+
+test("github, a non-sweap ruleset that already requires the pinned check: PASS, nothing written", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj/rules/branches/main": OK([pinned(3)]) }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0);
+  assert.match(lineOf(r, "required-check"), /^PASS\s+required-check: audit-gate is required on main, pinned to the GitHub Actions app \(15368\), by ruleset 3/);
+  assert.deepEqual(writes(f.calls), []);
+});
+
+test("github, an audit-gate requirement that is NOT pinned to the Actions app does not count", () => {
+  const d = bareRepo();
+  const any = { type: "required_status_checks", ruleset_id: 3, parameters: { required_status_checks: [{ context: "audit-gate" }] } };
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj/rules/branches/main": [OK([any]), OK([any, pinned(7)])] }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0);
+  assert.equal(writes(f.calls).length, 1, "an any-source requirement is forgeable by a commit status");
+});
+
+test("github, classic branch protection already requiring the pinned check: PASS, nothing written", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({
+    "GET repos/me/proj/rules/branches/main": OK([]),
+    "GET repos/me/proj/branches/main/protection/required_status_checks": OK({ strict: false, checks: [{ context: "audit-gate", app_id: 15368 }] }),
+  }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.match(lineOf(r, "required-check"), /^PASS.*by branch protection/);
+  assert.deepEqual(writes(f.calls), []);
+});
+
+test("github, sweap's own ruleset in effect: PASS, nothing written (idempotent)", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj/rules/branches/main": OK([pinned(7)]), "GET repos/me/proj/rulesets": OK([{ id: 7, name: RULESET_NAME, enforcement: "active" }]) }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0);
+  assert.match(lineOf(r, "required-check"), /^PASS/);
+  assert.deepEqual(writes(f.calls), []);
+});
+
+test("github, sweap's own ruleset active but edited: restored by PUT to ITS id; disabled: left alone, FAIL [owner]", () => {
+  const d = bareRepo();
+  let f = fakeGh(publicRoutes({
+    "GET repos/me/proj/rules/branches/main": [OK([]), OK([pinned(7)])],
+    "GET repos/me/proj/rulesets": OK([{ id: 7, name: RULESET_NAME, enforcement: "active" }]),
+    "PUT repos/me/proj/rulesets/7": OK({ id: 7 }),
+  }));
+  let r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0, r.lines.join("\n"));
+  assert.match(lineOf(r, "required-check"), /^PASS\s+required-check: restored/);
+  assert.deepEqual(writes(f.calls).map((c) => `${c.method} ${c.path}`), ["PUT repos/me/proj/rulesets/7"]);
+  assert.deepEqual(JSON.parse(writes(f.calls)[0].body), rulesetBody());
+
+  f = fakeGh(publicRoutes({ "GET repos/me/proj/rulesets": OK([{ id: 7, name: RULESET_NAME, enforcement: "disabled" }]) }));
+  r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 1);
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: sweap's ruleset .* enforcement is disabled/);
+  assert.deepEqual(writes(f.calls), []);
+});
+
+test("github, a write that does not show up on read-back is FAIL [agent], never PASS", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj/rules/branches/main": OK([]) }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 1);
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[agent\]: created ruleset 7, but main's rules do not show audit-gate/);
+});
+
+test("github, a write that loses a race to another session: main's rules show it on re-read, so PASS, never a false [owner] FAIL", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({
+    "GET repos/me/proj/rules/branches/main": [OK([]), OK([pinned(9)])],
+    "POST repos/me/proj/rulesets": { status: 422, body: { message: "Validation Failed: Name must be unique" } },
+  }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0, r.lines.join("\n"));
+  assert.match(lineOf(r, "required-check"), /^PASS\s+required-check: .*write failed \(HTTP 422\) but main's rules already show it/);
+});
+
+test("github, network failure: UNKNOWN, never N/A or FAIL, nothing written, exit 2", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes(), { network: true });
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 2);
+  assert.match(lineOf(r, "required-check"), /^UNKNOWN\s+required-check: reading me\/proj: could not reach GitHub/);
+  assert.deepEqual(writes(f.calls), []);
+});
+
+test("github, a network failure in the middle (on the write) is UNKNOWN too", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({ "POST repos/me/proj/rulesets": { network: true } }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 2);
+  assert.match(lineOf(r, "required-check"), /^UNKNOWN\s+required-check: writing the ruleset: could not reach GitHub/);
+});
+
+test("github, needs admin: no admin permission is FAIL [owner] with no write; a 403/404 on the write is the same", () => {
+  const d = bareRepo();
+  let f = fakeGh(publicRoutes({ "GET repos/me/proj": OK(repoInfo({ permissions: { admin: false, push: true, pull: true } })), "GET repos/me/proj/actions/permissions/workflow": { status: 403, body: { message: "Must have admin rights to Repository." } } }));
+  let r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 1);
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: .*needs admin on me\/proj/);
+  assert.match(lineOf(r, "token-permissions"), /^UNKNOWN\s+token-permissions: .*needs admin/);
+  assert.deepEqual(writes(f.calls), []);
+  f = fakeGh(publicRoutes({ "GET repos/me/proj/rules/branches/main": OK([]), "POST repos/me/proj/rulesets": { status: 404, body: { message: "Not Found" } } }));
+  r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 1);
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: GitHub refused to write the ruleset \(HTTP 404/);
+});
+
+test("github, no origin remote: FAIL [owner], gh never called; origin on another host: FAIL [owner]", () => {
+  let d = bareRepo(null);
+  let f = fakeGh(publicRoutes());
+  let r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 1);
+  assert.match(r.lines.join("\n"), /FAIL\s+required-check \[owner\]: this repo has no `origin` remote/);
+  assert.deepEqual(f.calls(), []);
+  d = bareRepo("git@ghe.example.com:me/proj.git");
+  r = runGithub({ cwd: d, gh: f.gh });
+  assert.match(r.lines.join("\n"), /origin is on ghe\.example\.com, not github\.com/);
+  assert.deepEqual(f.calls(), []);
+});
+
+test("github, origin names a repo gh cannot see: FAIL [owner] saying to create it", () => {
+  const d = bareRepo();
+  const f = fakeGh({});
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 1);
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: origin names me\/proj, but gh sees no such GitHub repo/);
+});
+
+test("github, a writable default GITHUB_TOKEN is FAIL [owner] with the fix, and is never changed", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj/actions/permissions/workflow": OK({ default_workflow_permissions: "write" }), "GET repos/me/proj/rules/branches/main": OK([pinned(7)]) }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 1);
+  assert.match(lineOf(r, "token-permissions"), /^FAIL\s+token-permissions \[owner\]: the default GITHUB_TOKEN is write.*default_workflow_permissions=read/);
+  assert.deepEqual(writes(f.calls), []);
+});
+
+test("github, a setup.waive for required-check writes no ruleset and says so", () => {
+  const d = bareRepo();
+  writeFileSync(join(d, "CLAUDE.md"), "# p\n\n## sweap config\n```\nsetup.waive: required-check — merges here go through a merge queue we run ourselves\n```\n");
+  const f = fakeGh(publicRoutes());
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.match(lineOf(r, "required-check"), /^WAIVED\s+required-check: merges here go through a merge queue/);
+  assert.deepEqual(writes(f.calls), []);
+  assert.equal(r.exit, 0);
+});
+
+// --- check -----------------------------------------------------------------------
+
+test("check --offline on a filled-in project scaffolded from the real templates: 0 FAIL", () => {
+  const d = filledProject();
+  const r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  const fails = r.lines.filter((l) => l.startsWith("FAIL"));
+  assert.deepEqual(fails, [], r.lines.join("\n"));
+  assert.equal(r.exit, 0);
+  for (const f of ["remote", "default-branch", "scaffold", "managed", "managed-committed", "allowlist", "verify", "stubs", "ci-scripts", "plugin-version"]) assert.equal(stateOf(r, f), "PASS", `${f}: ${lineOf(r, f)}`);
+  for (const f of ["required-check", "token-permissions", "review-secret"]) assert.match(lineOf(r, f), /^UNKNOWN.*--offline/);
+  assert.match(r.lines.at(-1), /^sweap-setup check --offline: \d+ PASS, 0 FAIL/);
+});
+
+test("check on a freshly scaffolded, unfilled project: the justfile and ci.yml stubs FAIL [agent], the defaults pass verify", () => {
+  const d = filledProject({ fill: false });
+  const r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.equal(r.exit, 1);
+  assert.match(lineOf(r, "stubs"), /^FAIL\s+stubs \[agent\]: justfile recipe\(s\) lint, typecheck, test, e2e still `exit 1`.*ci\.yml still has template stubs/);
+  assert.equal(stateOf(r, "verify"), "PASS", "the template now ships just typecheck / just lint / just ci-local");
+});
+
+test("check online, private Free with the secret: required-check N/A, token and secret PASS, a newer release WARNs", () => {
+  const d = filledProject();
+  const f = fakeGh({
+    "GET repos/me/proj": OK(repoInfo({ private: true })),
+    "GET user": OK({ login: "me", plan: { name: "free" } }),
+    "GET repos/me/proj/actions/permissions/workflow": OK({ default_workflow_permissions: "read" }),
+    "GET repos/me/proj/actions/secrets": OK({ total_count: 1, secrets: [{ name: "CLAUDE_CODE_OAUTH_TOKEN" }] }),
+  });
+  const r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir("99.0.0") });
+  assert.equal(r.exit, 0, r.lines.join("\n"));
+  assert.equal(stateOf(r, "required-check"), "N/A");
+  assert.equal(stateOf(r, "token-permissions"), "PASS");
+  assert.match(lineOf(r, "review-secret"), /^PASS.*presence only/);
+  assert.match(lineOf(r, "plugin-version"), /^WARN\s+plugin-version: installed .*, but 99\.0\.0 is released/);
+  assert.deepEqual(writes(f.calls), [], "check never writes");
+});
+
+test("check online, public repo without the ruleset: FAIL [agent] run sweap-setup github; without the secret: FAIL [owner]", () => {
+  const d = filledProject();
+  const f = fakeGh({
+    "GET repos/me/proj": OK(repoInfo()),
+    "GET repos/me/proj/rules/branches/main": OK([]),
+    "GET repos/me/proj/contents/.github/workflows/audit-gate.yml": OK({}),
+    "GET repos/me/proj/actions/permissions/workflow": OK({ default_workflow_permissions: "read" }),
+    "GET repos/me/proj/actions/secrets": OK({ total_count: 0, secrets: [] }),
+  });
+  const r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+  assert.equal(r.exit, 1);
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[agent\]: .*Run `sweap-setup github`/);
+  assert.match(lineOf(r, "review-secret"), /^FAIL\s+review-secret \[owner\]: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+  assert.match(r.lines.at(-1), /2 FAIL \(1 agent, 1 owner\)/);
+  assert.deepEqual(writes(f.calls), []);
+});
+
+test("check online, an org repo whose secret is set at the organization: PASS", () => {
+  const d = filledProject();
+  const f = fakeGh({
+    "GET repos/me/proj": OK(repoInfo({ private: true, owner: { login: "me", type: "Organization" } })),
+    "GET orgs/me": OK({ login: "me", plan: { name: "free" } }),
+    "GET repos/me/proj/actions/permissions/workflow": OK({ default_workflow_permissions: "read" }),
+    "GET repos/me/proj/actions/secrets": OK({ total_count: 0, secrets: [] }),
+    "GET repos/me/proj/actions/organization-secrets": OK({ total_count: 1, secrets: [{ name: "CLAUDE_CODE_OAUTH_TOKEN" }] }),
+  });
+  const r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "review-secret"), /^PASS\s+review-secret: CLAUDE_CODE_OAUTH_TOKEN is set as an organization secret/);
+  assert.equal(stateOf(r, "required-check"), "N/A", "a Free org's private repo has no rulesets either");
+});
+
+test("check online, audit-gate.yml not on main yet: required-check is an [owner] FAIL (merge the scaffold), not an [agent] loop", () => {
+  const d = filledProject();
+  const f = fakeGh({ "GET repos/me/proj": OK(repoInfo()), "GET repos/me/proj/rules/branches/main": OK([]) });
+  const r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: \.github\/workflows\/audit-gate\.yml is not on main yet/);
+});
+
+test("check online, network down: GitHub facts UNKNOWN, no FAIL, exit 0", () => {
+  const d = filledProject();
+  const f = fakeGh({}, { network: true });
+  const r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+  assert.equal(r.exit, 0, r.lines.join("\n"));
+  for (const k of ["required-check", "token-permissions", "review-secret"]) assert.match(lineOf(r, k), /^UNKNOWN.*could not reach GitHub/);
+  assert.equal(stateOf(r, "remote"), "PASS");
+});
+
+test("check: waivers print WAIVED with the reason on every run; a malformed or unknown waiver WARNs", () => {
+  const d = filledProject({ commit: false });
+  const md = readFileSync(join(d, "CLAUDE.md"), "utf8").replace("turns.default:", "setup.waive: review-secret — this repo wants no PR reviewer\nsetup.waive: nonsense — x\nsetup.waive: stubs\nturns.default:");
+  writeFileSync(join(d, "CLAUDE.md"), md);
+  const f = fakeGh({ "GET repos/me/proj": OK(repoInfo({ private: true })), "GET user": OK({ login: "me", plan: { name: "free" } }), "GET repos/me/proj/actions/permissions/workflow": OK({ default_workflow_permissions: "read" }), "GET repos/me/proj/actions/secrets": OK({ secrets: [] }) });
+  const r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "review-secret"), /^WAIVED\s+review-secret: this repo wants no PR reviewer \(setup\.waive in CLAUDE\.md; unwaived it reads FAIL \[owner\]/);
+  assert.ok(r.lines.some((l) => /^WARN\s+waivers: setup\.waive names "nonsense"/.test(l)));
+  assert.ok(r.lines.some((l) => /^WARN\s+waivers: setup\.waive: stubs is ignored/.test(l)));
+});
+
+test("check: allowlist gaps are FAIL [agent]; a deny rule opts out; a symlinked settings file is FAIL [owner]", () => {
+  const d = filledProject({ commit: false });
+  const sf = join(d, ".claude", "settings.json");
+  const s = JSON.parse(readFileSync(sf, "utf8"));
+  s.permissions.allow = s.permissions.allow.filter((x) => x !== "Bash(sweap-merge:*)");
+  writeFileSync(sf, JSON.stringify(s, null, 2));
+  let r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "allowlist"), /^FAIL\s+allowlist \[agent\]: 1 sweap command\(s\) are not allowlisted \(Bash\(sweap-merge:\*\)\)/);
+  s.permissions.deny = ["Bash(sweap-merge:*)"];
+  writeFileSync(sf, JSON.stringify(s, null, 2));
+  r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "allowlist"), /^PASS.*Opted out by a deny or ask rule, so left alone: sweap-merge/);
+  delete s.permissions.deny;
+  const real = join(d, "shared.json"); writeFileSync(real, JSON.stringify(s, null, 2));
+  rmSync(sf); symlinkSync(real, sf);
+  r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "allowlist"), /^FAIL\s+allowlist \[owner\]: \.claude\/settings\.json is a symlink/);
+});
+
+test("check: allowlisted in the working tree but not committed is WARN", () => {
+  const d = filledProject();
+  const sf = join(d, ".claude", "settings.json");
+  const s = JSON.parse(readFileSync(sf, "utf8"));
+  const full = s.permissions.allow.slice();
+  s.permissions.allow = full.filter((x) => x !== "Bash(sweap-setup:*)");
+  writeFileSync(sf, JSON.stringify(s, null, 2));
+  git(d, "commit", "-qam", "older allowlist"); git(d, "update-ref", "refs/remotes/origin/main", "HEAD");
+  s.permissions.allow = full; writeFileSync(sf, JSON.stringify(s, null, 2));
+  const r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "allowlist"), /^WARN\s+allowlist: every sweap command is allowlisted in the working tree, but origin\/main's committed/);
+});
+
+test("check: a hand-edited managed file is FAIL [agent]; a stale committed copy is WARN", () => {
+  const d = filledProject();
+  const gate = join(d, ".github", "scripts", "audit-gate.sh");
+  const orig = readFileSync(gate, "utf8");
+  writeFileSync(gate, orig + "# tampered\n");
+  let r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "managed"), /^FAIL\s+managed \[agent\]: \.github\/scripts\/audit-gate\.sh \(differs\)/);
+  assert.equal(stateOf(r, "managed-committed"), "PASS");
+  git(d, "commit", "-qam", "stale gate"); git(d, "update-ref", "refs/remotes/origin/main", "HEAD");
+  writeFileSync(gate, orig);
+  r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.equal(stateOf(r, "managed"), "PASS");
+  assert.match(lineOf(r, "managed-committed"), /^WARN\s+managed-committed: 1 sweap-managed file\(s\) on origin\/main differ.*audit-gate\.sh/);
+});
+
+test("check: missing ci-status.sh is FAIL [agent]; no origin is FAIL [owner]; a non-main default branch is FAIL [owner]", () => {
+  let d = filledProject({ commit: false });
+  rmSync(join(d, ".github", "scripts", "ci-status.sh"));
+  git(d, "remote", "remove", "origin");
+  let r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "ci-scripts"), /^FAIL\s+ci-scripts \[agent\]: \.github\/scripts\/ci-status\.sh missing/);
+  assert.match(lineOf(r, "remote"), /^FAIL\s+remote \[owner\]: this repo has no `origin` remote/);
+  d = filledProject();
+  const f = fakeGh({ "GET repos/me/proj": OK(repoInfo({ default_branch: "trunk" })), "GET repos/me/proj/rules/branches/trunk": OK([]) });
+  r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "default-branch"), /^FAIL\s+default-branch \[owner\]: the default branch is trunk/);
+  assert.match(lineOf(r, "required-check"), /^WARN\s+required-check: deferred: the default branch is trunk/);
+});
+
+test("check outside a git repo: FAIL [owner], exit 1", () => {
+  const d = tmp("nogit-");
+  const r = runCheck({ cwd: d, offline: true });
+  assert.equal(r.exit, 1);
+  assert.match(r.lines[0], /^FAIL\s+git \[owner\]: this folder is not a git repository/);
+});
+
+test("bin/sweap-setup runs through the wrapper (as a session would), resolves its root from its own path, and rejects bad usage", () => {
+  const d = filledProject();
+  const env = { ...process.env, SWEAP_PLUGINS_DIR: pluginsDir(INSTALLED) };
+  delete env.CLAUDE_PLUGIN_ROOT;
+  const ok = spawnSync(BIN, ["check", "--offline"], { cwd: d, encoding: "utf8", env });
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+  assert.match(ok.stdout, /PASS\s+managed: \d+ sweap-managed files match/);
+  const bad = spawnSync(BIN, ["frobnicate"], { cwd: d, encoding: "utf8", env });
+  assert.equal(bad.status, 64);
+  assert.match(bad.stderr, /usage: sweap-setup check/);
+  // github through the wrapper with the fake gh
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj/rules/branches/main": OK([pinned(7)]) }));
+  const gh = spawnSync(BIN, ["github"], { cwd: d, encoding: "utf8", env: { ...env, SWEAP_SETUP_GH: f.bin, FAKE_GH_FX: process.env.FAKE_GH_FX, FAKE_GH_LOG: process.env.FAKE_GH_LOG } });
+  assert.equal(gh.status, 0, gh.stdout + gh.stderr);
+  assert.match(gh.stdout, /^repo: me\/proj \(from git remote origin\)\nPASS\s+required-check/);
+});
+
+// --- 0.60.0 fix round ------------------------------------------------------------
+
+import { readMarker, markerPath, writeMarker, placeholderRecipes, findJustfile, scaffoldSettingsState, allowlistFact } from "./sweap-setup.mjs";
+const NAMES = execFileSync("bash", [SCAFFOLD, "--print-allowlist"], { encoding: "utf8" }).split("\n").filter(Boolean);
+
+test("github records its outcome in <git-common-dir>/sweap/required-check, for every state", () => {
+  const d = bareRepo();
+  let f = fakeGh(publicRoutes());
+  runGithub({ cwd: d, gh: f.gh });
+  let m = readMarker(d);
+  assert.equal(m.state, "PASS"); assert.equal(m.repo, "me/proj"); assert.match(m.at, /^\d{4}-\d\d-\d\dT/); assert.match(m.epoch, /^\d+$/);
+  assert.ok(markerPath(d).startsWith(join(d, ".git")), "under the git common dir, never in the working tree");
+  f = fakeGh(publicRoutes({ "GET repos/me/proj/contents/.github/workflows/audit-gate.yml": { status: 404, body: { message: "Not Found" } } }));
+  runGithub({ cwd: d, gh: f.gh });
+  m = readMarker(d); assert.equal(m.state, "DEFERRED"); assert.equal(m.cause, "workflow-absent");
+  f = fakeGh(publicRoutes({ "GET repos/me/proj": OK(repoInfo({ permissions: { admin: false } })) }));
+  runGithub({ cwd: d, gh: f.gh });
+  m = readMarker(d); assert.equal(m.state, "FAIL"); assert.equal(m.tag, "owner"); assert.match(m.reason, /needs admin/);
+  f = fakeGh({}, { network: true });
+  runGithub({ cwd: d, gh: f.gh });
+  assert.equal(readMarker(d).state, "UNKNOWN");
+  writeFileSync(join(d, "CLAUDE.md"), "## sweap config\n```\nsetup.waive: required-check — a merge queue we run ourselves\n```\n");
+  runGithub({ cwd: d, gh: fakeGh(publicRoutes()).gh });
+  assert.equal(readMarker(d).state, "WAIVED");
+  // a worktree shares the main checkout's marker
+  git(d, "commit", "-q", "--allow-empty", "-m", "x");
+  const wt = join(tmp("wt-"), "w"); git(d, "worktree", "add", "-q", wt);
+  assert.equal(readMarker(wt).state, "WAIVED");
+});
+
+test("check --offline reads the marker: PASS/N/A cached with the date, FAIL [owner] as recorded, UNKNOWN only with no marker", () => {
+  const d = filledProject();
+  let r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^UNKNOWN.*has not recorded a run/);
+  writeMarker(d, { state: "PASS", text: "audit-gate is required on main" }, "me/proj", new Date("2026-12-20T10:00:00Z"));
+  r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^PASS\s+required-check: audit-gate is required on main \(recorded by sweap-setup github at 2026-12-20T10:00:00\.000Z\)/);
+  writeMarker(d, { state: "FAIL", tag: "owner", text: "needs admin on me/proj" }, "me/proj");
+  r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: needs admin/);
+  writeMarker(d, { state: "DEFERRED", cause: "workflow-absent", text: "not on main yet" }, "me/proj");
+  r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^WARN\s+required-check: deferred/, "the workflow is on origin/main now: sweap retries it by itself");
+  git(d, "rm", "-q", ".github/workflows/audit-gate.yml"); git(d, "commit", "-qm", "drop"); git(d, "update-ref", "refs/remotes/origin/main", "HEAD");
+  r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: not on main yet/);
+});
+
+// The SessionStart scaffold relaunches `github` from the marker. FOREGROUND so
+// the launch is observable; one test runs it detached.
+function sessionStart(d, f, { source = "startup", foreground = true } = {}) {
+  const env = { ...process.env, CLAUDE_PROJECT_DIR: d, SWEAP_SETUP_GH: f.bin, FAKE_GH_FX: process.env.FAKE_GH_FX, FAKE_GH_LOG: process.env.FAKE_GH_LOG };
+  delete env.CLAUDE_PLUGIN_ROOT;
+  if (foreground) env.SWEAP_SETUP_FOREGROUND = "1"; else delete env.SWEAP_SETUP_FOREGROUND;
+  const t0 = Date.now();
+  const r = spawnSync("bash", [SCAFFOLD], { input: JSON.stringify({ source }), encoding: "utf8", env });
+  return { ...r, ms: Date.now() - t0 };
+}
+const launchedFile = (d) => join(d, ".git", "sweap", "required-check.launched");
+
+test("SessionStart: no launch while audit-gate.yml is not on origin/<default>", () => {
+  const d = filledProject({ commit: false });
+  git(d, "commit", "-q", "--allow-empty", "-m", "empty"); git(d, "update-ref", "refs/remotes/origin/main", "HEAD");
+  const f = fakeGh(publicRoutes());
+  sessionStart(d, f);
+  assert.deepEqual(f.calls(), []);
+  assert.ok(!existsSync(launchedFile(d)));
+});
+
+test("SessionStart: once audit-gate.yml is on origin/main it runs github, records PASS, then never again", () => {
+  const d = filledProject();
+  const f = fakeGh(publicRoutes());
+  const r = sessionStart(d, f);
+  assert.equal(r.status, 0);
+  assert.equal(readMarker(d).state, "PASS");
+  assert.equal(writes(f.calls).length, 1, "the ruleset was created");
+  const n = f.calls().length;
+  writeFileSync(launchedFile(d), "1 x\n"); // even with the 24 h window long past
+  sessionStart(d, f);
+  assert.equal(f.calls().length, n, "PASS is final: no second run");
+});
+
+test("SessionStart: one launch at a time across sessions (an atomic lock); a lock older than 10 minutes is stale", () => {
+  const d = filledProject();
+  const lock = join(d, ".git", "sweap", "required-check.lock");
+  mkdirSync(lock, { recursive: true });
+  const f = fakeGh(publicRoutes());
+  sessionStart(d, f);
+  assert.deepEqual(f.calls(), [], "another session holds the lock: no second launch");
+  assert.ok(!existsSync(launchedFile(d)), "a skipped launch is not recorded as an attempt");
+  const old = new Date(Date.now() - 11 * 60 * 1000);
+  utimesSync(lock, old, old);
+  sessionStart(d, f);
+  assert.equal(readMarker(d).state, "PASS", "a stale lock does not block forever");
+  assert.ok(!existsSync(lock), "the lock is removed when the run ends");
+});
+
+test("SessionStart: N/A and WAIVED are final too", () => {
+  for (const state of ["N/A", "WAIVED"]) {
+    const d = filledProject();
+    writeMarker(d, { state, text: "x" }, "me/proj", new Date("2020-01-01T00:00:00Z"));
+    const f = fakeGh(publicRoutes());
+    sessionStart(d, f);
+    assert.deepEqual(f.calls(), [], state);
+  }
+});
+
+test("SessionStart: a non-final marker is retried at most once per 24 h", () => {
+  const d = filledProject();
+  const now = Math.floor(Date.now() / 1000);
+  writeMarker(d, { state: "UNKNOWN", text: "could not reach GitHub" }, "me/proj", new Date((now - 3600) * 1000));
+  const f = fakeGh(publicRoutes(), { network: true });
+  sessionStart(d, f);
+  assert.deepEqual(f.calls(), [], "an attempt an hour ago: wait");
+  writeMarker(d, { state: "UNKNOWN", text: "could not reach GitHub" }, "me/proj", new Date((now - 90000) * 1000));
+  sessionStart(d, f);
+  assert.ok(f.calls().length > 0, "25 h later: retry");
+  const n = f.calls().length;
+  sessionStart(d, f);
+  assert.equal(f.calls().length, n, "and not again in the same 24 h");
+});
+
+test("SessionStart: a deferral for the missing workflow retries as soon as the workflow lands, once", () => {
+  const d = filledProject();
+  writeMarker(d, { state: "DEFERRED", cause: "workflow-absent", text: "not on main yet" }, "me/proj", new Date());
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj/contents/.github/workflows/audit-gate.yml": { status: 404, body: { message: "Not Found" } } }));
+  sessionStart(d, f);
+  const n = f.calls().length;
+  assert.ok(n > 0, "the cause is gone locally: retry now, not in 24 h");
+  assert.equal(readMarker(d).state, "DEFERRED");
+  sessionStart(d, f);
+  assert.equal(f.calls().length, n, "a repeated deferral does not fire on every session");
+});
+
+test("SessionStart: a recorded FAIL [owner] is named in one line, at most once a day", () => {
+  const d = filledProject();
+  writeMarker(d, { state: "FAIL", tag: "owner", text: "creating the ruleset needs admin on me/proj" }, "me/proj", new Date());
+  const f = fakeGh(publicRoutes());
+  let r = sessionStart(d, f);
+  assert.match(r.stdout, /audit-gate is not a required check on me\/proj yet, and only you can fix it: creating the ruleset needs admin/);
+  r = sessionStart(d, f);
+  assert.equal(r.stdout, "", "not every session");
+});
+
+test("SessionStart: compact/clear and /sweap:init never launch it", () => {
+  const d = filledProject();
+  const f = fakeGh(publicRoutes());
+  sessionStart(d, f, { source: "compact" });
+  spawnSync("bash", [SCAFFOLD], { input: JSON.stringify({ cwd: d, source: "init-command" }), encoding: "utf8", env: { ...process.env, SWEAP_SETUP_GH: f.bin, SWEAP_SETUP_FOREGROUND: "1" } });
+  assert.deepEqual(f.calls(), []);
+});
+
+test("SessionStart: the launch is detached, so a slow GitHub never delays the session start", async () => {
+  const d = filledProject();
+  const f = fakeGh(publicRoutes(), { delayMs: 1500 });
+  const r = sessionStart(d, f, { foreground: false });
+  assert.equal(r.status, 0);
+  assert.ok(r.ms < 1400, `the hook returned in ${r.ms} ms`);
+  for (let i = 0; i < 100 && !(readMarker(d) && readMarker(d).state === "PASS"); i++) await new Promise((res) => setTimeout(res, 200));
+  assert.equal(readMarker(d).state, "PASS", "the detached run finished and recorded PASS");
+});
+
+test("check: a disabled sweap ruleset is FAIL [owner] in check too, and a recorded owner FAIL stays [owner]", () => {
+  const d = filledProject();
+  const base = { "GET repos/me/proj": OK(repoInfo()), "GET repos/me/proj/rules/branches/main": OK([]), "GET repos/me/proj/contents/.github/workflows/audit-gate.yml": OK({}) };
+  let f = fakeGh({ ...base, "GET repos/me/proj/rulesets": OK([{ id: 7, name: RULESET_NAME, enforcement: "disabled" }]) });
+  let r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: sweap's ruleset .* enforcement is disabled/);
+  writeMarker(d, { state: "FAIL", tag: "owner", text: "GitHub rejected the ruleset (HTTP 422: x)" }, "me/proj");
+  f = fakeGh({ ...base, "GET repos/me/proj/rulesets": OK([]) });
+  r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[owner\]: GitHub rejected the ruleset/);
+});
+
+test("check: gh signed out or SSO on the repo read is FAIL [owner] (as in github), and default-branch falls back to origin/HEAD", () => {
+  const d = filledProject();
+  for (const body of [{ status: 401, body: { message: "Bad credentials" } }, { status: 403, body: { message: "Resource protected by organization SAML enforcement." } }]) {
+    const f = fakeGh({ "GET repos/me/proj": body });
+    const r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+    assert.match(lineOf(r, "remote"), /^FAIL\s+remote \[owner\]: reading me\/proj: (gh is not signed in|the gh token is not authorized for this organization's SSO)/);
+    assert.equal(stateOf(r, "default-branch"), "PASS");
+  }
+});
+
+// S1: the refusal fixtures are [owner], never [agent].
+function noJqPath() {
+  const dir = tmp("nojq-");
+  for (const b of ["/usr/bin", "/bin"]) for (const f of execFileSync("ls", [b], { encoding: "utf8" }).split("\n")) if (f && f !== "jq") { try { symlinkSync(join(b, f), join(dir, f)); } catch { /* dup */ } }
+  return dir;
+}
+test("check: every settings file the scaffold refuses is an [owner] FAIL with its reason (the init loop can end)", () => {
+  const cases = [
+    ["env-shape", '{"env": "inherit"}\n', /has an "env" that is not an object/],
+    ["perm-shape", '{"permissions": "all"}\n', /has a "permissions" that is not an object/],
+    ["perm-list", '{"permissions": {"allow": {"x": 1}}}\n', /permissions\.allow, deny or ask that is not an array/],
+    ["top-array", "[1, 2]\n", /has a top level that is not an object/],
+    ["not-json", '{"env": {', /is not valid JSON/],
+    ["crlf", '{\r\n  "env": {}\r\n}\r\n', /uses CRLF line endings/],
+  ];
+  for (const [name, content, why] of cases) {
+    const d = filledProject({ commit: false });
+    writeFileSync(join(d, ".claude", "settings.json"), content);
+    const r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+    assert.match(lineOf(r, "allowlist"), /^FAIL\s+allowlist \[owner\]: /, name);
+    assert.match(lineOf(r, "allowlist"), why, name);
+  }
+  // .claude/ not writable and no settings.json
+  const d = filledProject({ commit: false });
+  rmSync(join(d, ".claude", "settings.json")); chmodSync(join(d, ".claude"), 0o555);
+  let r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  chmodSync(join(d, ".claude"), 0o755);
+  assert.match(lineOf(r, "allowlist"), /^FAIL\s+allowlist \[owner\]: .*\.claude\/ is missing or not writable/);
+  // jq absent: the scaffold cannot edit at all
+  const e = filledProject({ commit: false });
+  rmSync(join(e, ".claude", "settings.json"));
+  const save = process.env.PATH; process.env.PATH = noJqPath();
+  try { r = runCheck({ cwd: e, offline: true, pluginsDir: pluginsDir(INSTALLED) }); } finally { process.env.PATH = save; }
+  assert.match(lineOf(r, "allowlist"), /^FAIL\s+allowlist \[owner\]: .*jq is not installed/);
+});
+
+test("check: the loop terminates — every [agent] FAIL fixture is cleared by the fix its line names", () => {
+  const init = (d) => spawnSync("bash", [SCAFFOLD], { input: JSON.stringify({ cwd: d, source: "init-command" }), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: d } });
+  const cases = [
+    ["scaffold", (d) => rmSync(join(d, "justfile")), init, /Run \/sweap:init/],
+    ["managed", (d) => writeFileSync(join(d, ".github", "scripts", "ci-lane.sh"), "tampered\n"), init, /Run \/sweap:init/],
+    ["allowlist", (d) => { const p = join(d, ".claude", "settings.json"); const j = JSON.parse(readFileSync(p, "utf8")); j.permissions.allow = j.permissions.allow.slice(3); writeFileSync(p, JSON.stringify(j, null, 2)); }, init, /Run \/sweap:init/],
+    ["ci-scripts", (d) => rmSync(join(d, ".github", "scripts", "ci-summary.sh")), init, /Run \/sweap:init/],
+    ["verify", (d) => { const p = join(d, "CLAUDE.md"); writeFileSync(p, readFileSync(p, "utf8").replace("verify.lint:      just lint", "verify.lint:      <your lint cmd>")); },
+      (d) => { const p = join(d, "CLAUDE.md"); writeFileSync(p, readFileSync(p, "utf8").replace("<your lint cmd>", "just lint")); }, /template defaults are/],
+    ["stubs", (d) => { const p = join(d, "justfile"); writeFileSync(p, readFileSync(p, "utf8").replace("pnpm exec eslint .", 'echo "lint: <fill in for your stack>" && exit 1')); },
+      (d) => { const p = join(d, "justfile"); writeFileSync(p, readFileSync(p, "utf8").replace('echo "lint: <fill in for your stack>" && exit 1', "cargo clippy -- -D warnings")); }, /Fill them in/],
+  ];
+  for (const [fact, breakIt, fix, names] of cases) {
+    const d = filledProject({ commit: false });
+    breakIt(d);
+    let r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+    assert.match(lineOf(r, fact), new RegExp(`^FAIL\\s+${fact} \\[agent\\]: `), `${fact} starts as an [agent] FAIL`);
+    assert.match(lineOf(r, fact), names, `${fact} names its fix`);
+    fix(d);
+    r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+    assert.equal(stateOf(r, fact), "PASS", `${fact} after its fix: ${lineOf(r, fact)}`);
+  }
+  // required-check [agent] → run sweap-setup github → PASS
+  const d = filledProject();
+  const f = fakeGh(publicRoutes({ "GET repos/me/proj/actions/secrets": OK({ secrets: [{ name: "CLAUDE_CODE_OAUTH_TOKEN" }] }) }));
+  let r = runCheck({ cwd: d, gh: makeGh({ bin: f.bin }), pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[agent\]: .*Run `sweap-setup github`/);
+  runGithub({ cwd: d, gh: f.gh });
+  r = runCheck({ cwd: d, gh: makeGh({ bin: f.bin }), pluginsDir: pluginsDir(INSTALLED) });
+  assert.equal(stateOf(r, "required-check"), "PASS", lineOf(r, "required-check"));
+});
+
+test("check and scaffold: ci.yaml, Justfile and .justfile count; the scaffold never adds a second one beside them", () => {
+  for (const [from, to] of [[".github/workflows/ci.yml", ".github/workflows/ci.yaml"], ["justfile", ".justfile"], ["justfile", "Justfile"]]) {
+    const d = filledProject({ commit: false });
+    execFileSync("mv", [join(d, from), join(d, to + ".tmp")]); execFileSync("mv", [join(d, to + ".tmp"), join(d, to)]);
+    let r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+    assert.equal(stateOf(r, "scaffold"), "PASS", `${to}: ${lineOf(r, "scaffold")}`);
+    assert.equal(stateOf(r, "stubs"), "PASS", `${to} is the file the stubs are read from`);
+    spawnSync("bash", [SCAFFOLD], { input: JSON.stringify({ cwd: d, source: "init-command" }), encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: d } });
+    const names = readdirSync(dirname(join(d, to)));
+    assert.equal(names.filter((n) => n.toLowerCase() === basename(from).toLowerCase() || n.toLowerCase() === basename(to).toLowerCase()).length, 1, `${to}: ${names.join(" ")}`);
+  }
+  assert.equal(findJustfile(tmp("nojf-")), null);
+});
+
+test("check: a gate recipe that only echoes is a WARN on stubs, never a FAIL", () => {
+  const d = filledProject({ commit: false });
+  const p = join(d, "justfile");
+  writeFileSync(p, readFileSync(p, "utf8").replace("pnpm exec eslint .", "echo lint ok").replace("pnpm exec tsc --noEmit", "true"));
+  const r = runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "stubs"), /^WARN\s+stubs: justfile recipe\(s\) lint, typecheck only echo or do nothing, so `just lint` runs nothing real/);
+  assert.equal(r.exit, 0);
+  assert.deepEqual(placeholderRecipes("lint: lint-js lint-css\nlint-js:\n    eslint .\n"), [], "a recipe of dependencies is real");
+});
+
+test("origin through an ssh alias that resolves to github.com is github.com; ssh.github.com:443 too; other hosts still FAIL", () => {
+  const bin = tmp("fakessh-");
+  writeFileSync(join(bin, "ssh"), '#!/bin/sh\n[ "$1" = -G ] || exit 2\ncase "$2" in github-work) echo "hostname github.com";; *) echo "hostname $2";; esac\necho "port 22"\n');
+  chmodSync(join(bin, "ssh"), 0o755);
+  const save = process.env.PATH; process.env.PATH = `${bin}:${save}`;
+  try {
+    for (const url of ["git@github-work:me/proj.git", "ssh://git@ssh.github.com:443/me/proj.git"]) {
+      const d = bareRepo(url);
+      const f = fakeGh(publicRoutes());
+      const r = runGithub({ cwd: d, gh: f.gh });
+      assert.equal(r.lines[0], "repo: me/proj (from git remote origin)", url);
+      assert.equal(r.exit, 0, r.lines.join("\n"));
+    }
+    const d = bareRepo("git@gitlab-alias:me/proj.git");
+    const r = runGithub({ cwd: d, gh: fakeGh({}).gh });
+    assert.match(r.lines.join("\n"), /origin is on gitlab-alias, not github\.com/);
+  } finally { process.env.PATH = save; }
+});
+
+test("a hanging gh is cut at the cap: UNKNOWN within it (in process, and through the wrapper's env override)", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes(), { hang: true });
+  let t0 = Date.now();
+  const r = runGithub({ cwd: d, gh: makeGh({ bin: f.bin, timeoutMs: 300 }) });
+  assert.ok(Date.now() - t0 < 2500, `took ${Date.now() - t0} ms`);
+  assert.match(lineOf(r, "required-check"), /^UNKNOWN.*gh gave no answer within 0\.3 s/);
+  t0 = Date.now();
+  const w = spawnSync(BIN, ["github"], { cwd: d, encoding: "utf8", env: { ...process.env, SWEAP_SETUP_GH: f.bin, SWEAP_SETUP_GH_TIMEOUT_MS: "300" } });
+  assert.ok(Date.now() - t0 < 4000, `wrapper took ${Date.now() - t0} ms`);
+  assert.equal(w.status, 2);
+  assert.match(w.stdout, /UNKNOWN\s+required-check: .*gh gave no answer within 0\.3 s/);
+});
+
+test("the whole command has a time budget: past it, the remaining facts are UNKNOWN at once", () => {
+  const d = bareRepo();
+  const f = fakeGh(publicRoutes(), { delayMs: 400 });
+  const t0 = Date.now();
+  const r = runGithub({ cwd: d, gh: makeGh({ bin: f.bin, budgetMs: 1000 }) });
+  assert.ok(Date.now() - t0 < 3000, `took ${Date.now() - t0} ms`);
+  assert.match(r.lines.join("\n"), /time budget for GitHub calls is used up|gh gave no answer/);
+  assert.equal(r.exit, 2);
+});
+
+test("the rulesets list is paginated: sweap's ruleset on page 2 is found, not duplicated", () => {
+  const d = bareRepo();
+  const many = Array.from({ length: 100 }, (_, i) => ({ id: 100 + i, name: `other ${i}`, enforcement: "active" }));
+  const f = fakeGh(publicRoutes({
+    "GET repos/me/proj/rules/branches/main": [OK([]), OK([pinned(7)])],
+    "GET repos/me/proj/rulesets": { status: 200, pages: [many, [{ id: 7, name: RULESET_NAME, enforcement: "active" }]] },
+    "PUT repos/me/proj/rulesets/7": OK({ id: 7 }),
+  }));
+  const r = runGithub({ cwd: d, gh: f.gh });
+  assert.equal(r.exit, 0, r.lines.join("\n"));
+  assert.deepEqual(writes(f.calls).map((c) => `${c.method} ${c.path}`), ["PUT repos/me/proj/rulesets/7"]);
+});
+
+test("ciYmlStubs: a trailing YAML comment is not a stub; a quoted '#' is not a comment", () => {
+  assert.deepEqual(ciYmlStubs('path: dist/report # <fill in for your stack>\n'), []);
+  assert.deepEqual(ciYmlStubs('run: echo "a # <fill in for your stack>"\n'), [1]);
+});
+
+test("the default gh cap is 10 s and the budget 45 s (the spec's numbers)", async () => {
+  const m = await import("./sweap-setup.mjs");
+  assert.equal(m.GH_TIMEOUT_MS, 10000);
+  assert.equal(m.BUDGET_MS, 45000);
+  assert.match(readFileSync(join(HERE, "sweap-setup.mjs"), "utf8"), /timeout: cap,/);
+});
+
+test("check: someone else's DISABLED ruleset is not sweap's — the line stays [agent] run sweap-setup github", () => {
+  const d = filledProject();
+  const f = fakeGh({ "GET repos/me/proj": OK(repoInfo()), "GET repos/me/proj/rules/branches/main": OK([]), "GET repos/me/proj/contents/.github/workflows/audit-gate.yml": OK({}),
+    "GET repos/me/proj/rulesets": OK([{ id: 3, name: "main gate", enforcement: "disabled" }, { id: 4, name: "tags", enforcement: "active" }]) });
+  const r = runCheck({ cwd: d, gh: f.gh, pluginsDir: pluginsDir(INSTALLED) });
+  assert.match(lineOf(r, "required-check"), /^FAIL\s+required-check \[agent\]: audit-gate is not a required check on main yet/);
+});
