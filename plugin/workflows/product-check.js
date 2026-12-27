@@ -502,7 +502,7 @@ if (A.bad || !M || !/^[A-Za-z][A-Za-z0-9.]*$/.test(M)) {
 const call = async (prompt, opts) => {
   try {
     const out = await agent(prompt, opts)
-    if (out === null || out === undefined) return { ok: false, why: `agent "${opts.label}" returned nothing` }
+    if (out === null || out === undefined) return { ok: false, why: `agent "${opts.label}" returned nothing (stopped, usage limit, API death, or a schema over the 4,096-character cap)` }
     return { ok: true, value: out }
   } catch (e) {
     return { ok: false, why: `agent "${opts.label}" threw: ${String((e && e.message) || e)}` }
@@ -536,20 +536,17 @@ const STATE_ROOT = '${SWEAP_STATE_DIR:-$HOME/.local/state/sweap}'
 phase('Preflight')
 const PREFLIGHT = {
   type: 'object',
-  required: ['already', 'running', 'primary', 'repo', 'default_branch', 'sha', 'sha7', 'date', 'backlog_dir', 'dir', 'tree', 'swept', 'excluded', 'surface', 'surface_reason', 'live', 'prev', 'final', 'docs'],
+  required: ['already', 'running', 'primary', 'default_branch', 'sha', 'date', 'backlog_dir', 'dir', 'swept', 'excluded', 'surface', 'surface_reason', 'live', 'prev', 'final', 'docs'],
   properties: {
     already: { type: 'boolean', description: 'true when a finished check for this milestone and commit exists (status.json finished, or a committed report with this sha)' },
     already_report: { type: 'string', description: 'its report path when already is true, else ""' },
     running: { type: 'string', description: '"" unless `sweap-product-check begin` exited 4; then its message' },
     primary: { type: 'string', description: 'absolute path of the primary checkout' },
-    repo: { type: 'string', description: 'basename of the primary checkout' },
     default_branch: { type: 'string' },
     sha: { type: 'string', description: 'the pinned commit, 40 hex' },
-    sha7: { type: 'string' },
     date: { type: 'string', description: 'date -u +%F' },
     backlog_dir: { type: 'string', description: 'backlog.dir from the sweap config, with a trailing slash (roadmap/ by default)' },
     dir: { type: 'string', description: 'absolute path of this check\'s state directory' },
-    tree: { type: 'string', description: 'absolute path of the arms\' tree (<dir>/tree)' },
     swept: { type: 'array', items: { type: 'string' }, description: 'what the sweep removed or stopped, one line each' },
     excluded: { type: 'array', items: { type: 'string' }, description: 'paths removed from the tree' },
     surface: { enum: ['ui', 'none'] },
@@ -568,10 +565,9 @@ const PREFLIGHT = {
     },
     prev: {
       type: 'object',
-      required: ['sha', 'path', 'open', 'closed', 'open_count', 'cut', 'dropped_goals', 'live_status', 'live_kind'],
+      required: ['sha', 'open', 'closed', 'open_count', 'cut', 'dropped_goals', 'live_status', 'live_kind'],
       properties: {
         sha: { type: 'string', description: 'the commit the last check ran on, "" when there is none' },
-        path: { type: 'string' },
         open: { type: 'array', items: { type: 'object', required: ['key', 'severity', 'cls', 'kind', 'hold', 'title', 'where'], properties: { key: { type: 'string' }, severity: { type: 'string' }, cls: { type: 'string' }, kind: { type: 'string', description: 'defect, missing-capability or question; defect when the line has no kind column' }, hold: { type: 'string', description: '"" for "-" or a line with no hold column' }, title: { type: 'string' }, where: { type: 'string' } } } },
         closed: { type: 'array', items: { type: 'object', required: ['key', 'title'], properties: { key: { type: 'string' }, title: { type: 'string' } } } },
         open_count: { type: 'integer', description: 'the `open:` number in that report\'s frontmatter' },
@@ -597,7 +593,7 @@ const pre = await callAs('stage',
     `6. BUILD THE ARMS' TREE: \`mkdir dir/tree && git -C P archive <sha> | tar -x -C dir/tree\` (no .git: the arms get files, never history). Then delete from the tree, and list in excluded: the backlog dir, the backlog file, every directory named audits, discovered, product-checks or sessions, docs/research, .claude/, and every CLAUDE.md, AGENTS.md and CLAUDE.local.md at any depth. Delete every symlink in the tree whose target resolves outside it.\n` +
     `7. SURFACE: "ui" when the tree has product screens a user meets (routes, pages, screens of a web or mobile app), else "none" with the reason (a library, a CLI, a pure API).\n` +
     `8. THE LIVE ARM'S GATE. ok only when ALL hold: a Playwright (or equivalent) e2e harness that brings the app up locally with throwaway data; per-run isolation from that harness (a database the project's own script creates and drops per run id, never the dev database or one fixed database a run could share); fake mail, SMS and billing (a local mail catcher, fake providers); local pages only, never staging or production; surface is ui. Bring services up exactly as /sweap:milestone's environment pre-flight does: if services.up is declared, \`docker info\`; if that fails on macOS with the docker CLI present, \`open -a Docker\` and poll \`docker info\` every 3 s for up to 90 s; then run services.up. Never stop, recreate or prune anything. Then, for the commands the live arm will need (the database create and drop scripts in list or dry-run mode, \`kill -0 $$\`), run each once harmlessly; a refusal makes kind "permission". kind: "no-harness" when the project has no such harness (a standing fact), "environment" when a service would not come up, "permission" when a command was refused, "no-surface" when surface is none. Pick port: a free port outside the harness's hashed e2e port range when it declares one (check the port and its neighbours are free with lsof).\n` +
-    `9. THE LAST CHECK. Among STATE's other directories with status.json "finished": true, and the reports in <default>'s <backlog.dir>product-checks/ (not tasks.md), take the newest by date then started. From its report: sha (frontmatter), path, the "## Open findings" lines as open (each line is key · severity · class · kind · hold · title · where; an older line without the kind and hold columns is key · severity · class · title · where), the "## Closed findings" lines as closed, open_count from its \`open:\` frontmatter, the task ids its "## Not runnable or cut" section lists as cut, live_status (first word of its live: line), live_kind from its status.json if there is one. No earlier check: sha "", every list empty, open_count 0. dropped_goals: the "## Dropped" lines of <default>'s <backlog.dir>product-checks/tasks.md (the human's copy) joined with those of the newest state tasks.md whose status.json has no landed_pr. tasks_blob: \`git -C P rev-parse origin/<default>:<backlog.dir>product-checks/tasks.md\` or "". deliberate: the lines under "## Deliberate choices" in the surface contract on origin/<default>.\n` +
+    `9. THE LAST CHECK. Among STATE's other directories with status.json "finished": true, and the reports in <default>'s <backlog.dir>product-checks/ (not tasks.md), take the newest by date then started. From its report: sha (frontmatter), the "## Open findings" lines as open (each line is key · severity · class · kind · hold · title · where; an older line without the kind and hold columns is key · severity · class · title · where), the "## Closed findings" lines as closed, open_count from its \`open:\` frontmatter, the task ids its "## Not runnable or cut" section lists as cut, live_status (first word of its live: line), live_kind from its status.json if there is one. No earlier check: sha "", every list empty, open_count 0. dropped_goals: the "## Dropped" lines of <default>'s <backlog.dir>product-checks/tasks.md (the human's copy) joined with those of the newest state tasks.md whose status.json has no landed_pr. tasks_blob: \`git -C P rev-parse origin/<default>:<backlog.dir>product-checks/tasks.md\` or "". deliberate: the lines under "## Deliberate choices" in the surface contract on origin/<default>.\n` +
     `10. final: true when ${M} holds an item with \`launch: true\`, or no milestone after ${M} in the backlog index has an item that is not done.\n` +
     `11. docs: the tree-relative paths of the product docs (README, docs/ minus research) and the surface contract, comma separated.\n\n` +
     `Return the JSON. Read no item file, note, audit or earlier report beyond what steps 3 and 9 name.`,
@@ -605,8 +601,12 @@ const pre = await callAs('stage',
 )
 if (!pre.ok) return { status: 'stopped', milestone: M, reason: `preflight: ${pre.why}` }
 const P = pre.value
+// Derived here, not asked of the preflight agent (each field it returns counts
+// against the schema cap: schema-size.test.mjs).
+const repo = String(P.primary || '').replace(/\/+$/, '').split('/').pop()
+const treeDir = `${String(P.dir || '').replace(/\/+$/, '')}/tree` // preflight step 6 builds it there
 if (P.already) {
-  log(`${M} was already checked at ${P.sha7 || A.sha}: ${P.already_report}`)
+  log(`${M} was already checked at ${(P.sha || '').slice(0, 7) || A.sha}: ${P.already_report}`)
   return { status: 'already-done', milestone: M, sha: P.sha, report_path: P.already_report || null }
 }
 if (P.running) return { status: 'stopped', milestone: M, sha: P.sha || null, reason: `another attempt of this check is running or died less than 3 hours ago (${oneLine(P.running, 200)}): resume that run by its id instead of launching a new one` }
@@ -701,8 +701,8 @@ const TASKS = {
   },
 }
 const tasksOut = await callAs('stage',
-  `Build the task list for the product check of milestone ${M} at ${P.sha}. The arms' tree is ${P.tree}; the primary checkout is ${P.primary}.\n\n` +
-    `- The saved core: ${P.primary}/${P.backlog_dir}product-checks/tasks.md on ${P.default_branch} (\`git -C ${P.primary} show origin/${P.default_branch}:${P.backlog_dir}product-checks/tasks.md\`): it is the human's copy and their edits win. Only when the newest tasks.md in "${STATE_ROOT}/${P.repo}/product-checks" belongs to a check whose status.json has no landed_pr (its PR never opened) and is newer, start from that one instead, keeping the human's copy's Dropped goals. Keep each saved task and its id. Prune a saved task whose start screen or route no longer exists in the tree, and list it in pruned. Never re-add a dropped goal: ${(P.prev.dropped_goals || []).length ? (P.prev.dropped_goals || []).map((g) => JSON.stringify(oneLine(g, 120))).join(', ') : '(none)'}.\n` +
+  `Build the task list for the product check of milestone ${M} at ${P.sha}. The arms' tree is ${treeDir}; the primary checkout is ${P.primary}.\n\n` +
+    `- The saved core: ${P.primary}/${P.backlog_dir}product-checks/tasks.md on ${P.default_branch} (\`git -C ${P.primary} show origin/${P.default_branch}:${P.backlog_dir}product-checks/tasks.md\`): it is the human's copy and their edits win. Only when the newest tasks.md in "${STATE_ROOT}/${repo}/product-checks" belongs to a check whose status.json has no landed_pr (its PR never opened) and is newer, start from that one instead, keeping the human's copy's Dropped goals. Keep each saved task and its id. Prune a saved task whose start screen or route no longer exists in the tree, and list it in pruned. Never re-add a dropped goal: ${(P.prev.dropped_goals || []).length ? (P.prev.dropped_goals || []).map((g) => JSON.stringify(oneLine(g, 120))).join(', ') : '(none)'}.\n` +
     `- No saved core (first_run true): draft one. Find the roles in the tree's code (permission checks, role enums) and docs${A.roles.length ? `, and keep only these roles the human picked: ${A.roles.join(', ')}` : ''}. Derive the top tasks per role from the product docs (${P.docs || 'README and docs/'}) and the milestone NAMES that \`sweap-product-check milestones\` prints (names only, never the text under them). One shared list: each task names every role that does it.\n` +
     `- Fresh extras: for what this milestone added, read only the list of changed route and screen files (\`git -C ${P.primary} diff --name-only ${prev.sha || `${P.sha}~1`} ${P.sha}\`) and the tree; add a task for each new thing a user can now do that no task covers (source "extra").\n` +
     `- The coverage rule is fixed, general method, the same for every project: a session's life (arrive, leave, hand the machine to a colleague) and each main object's life (create, find, change, undo or remove).\n` +
@@ -754,7 +754,7 @@ const LIVE_OUT = {
 }
 const FINDING_RULES =
   `Report each problem as: task and step, role, what happens, where (tree-relative file:line, or a screenshot path), severity (critical, major or minor), how it is known (seen, read in code, inferred), and deliberate (true when the code or the surface contract says it was chosen — report it anyway). ` +
-  `Use absolute paths under ${P.tree} for every Read, Grep and Glob, and always pass Grep and Glob a path: anything outside the tree is denied. The tree has no history, backlog or earlier findings, by design; do not look for them.`
+  `Use absolute paths under ${treeDir} for every Read, Grep and Glob, and always pass Grep and Glob a path: anything outside the tree is denied. The tree has no history, backlog or earlier findings, by design; do not look for them.`
 const METHOD_A =
   `A. CODE TASK WALKTHROUGH. Walk each task step by step from where the user starts, reading the route and component code. At each step answer: what is visible, and which action the user takes; will they try it, see the control, connect it to their goal, and see that it worked; what opens, over which screen, and what stays behind it while it is open; where save, close and an error land; how they get back (Back, a breadcrumb, close, the nav). A step with no control for it is a finding.`
 const METHOD_B =
@@ -765,7 +765,7 @@ const METHOD_B =
 const methodIntro = `The methods are fixed, general usability method (cognitive walkthrough, graph checks, Nielsen, NN/g, Krug), the same for every project, so counts compare across runs. Tasks (role, goal, start), in priority order:\n${taskList}\n\nRoles: ${roles.join(', ')}.\n\n`
 const LIVE_DIR = `${P.dir}/live`
 const METHOD_C =
-  `C. LIVE TASK TEST on a throwaway local copy. The tree is ${P.tree}; your log, screenshots and scripts go under ${LIVE_DIR}. The project's harness, as preflight found it:\n${P.live.harness}\n\n` +
+  `C. LIVE TASK TEST on a throwaway local copy. The tree is ${treeDir}; your log, screenshots and scripts go under ${LIVE_DIR}. The project's harness, as preflight found it:\n${P.live.harness}\n\n` +
   `- CONTINUE, NEVER REDO: if ${LIVE_DIR}/arm-c.log exists, an earlier attempt of this same check died. Run \`sweap-product-check sweep ${P.dir} --keep-tree\` first (it stops what that attempt recorded and drops its database), then set up again and continue after the last task the log marks finished.\n` +
   `- SET UP: read the attempt suffix from the shell (\`date +%s\`) and use it in every database name and mail address you create (pc_${M.toLowerCase().replace(/[^a-z0-9]/g, '')}_${sha7}_<suffix>). Install dependencies in the tree (the tree has no .git: a project script that calls git fails here, which is an environment limit to report, never a product finding). Create the per-run database with the project's own script. RECORD EVERY RESOURCE the moment you create it, so a later sweep can remove exactly that and nothing else: \`sweap-product-check record ${P.dir} drop <absolute dir to run it from> <the project's drop command with the full database name>\` for the database, and \`sweap-product-check record ${P.dir} pid <pid> <a word from the server's command line>\` for the server you start. Start the app the way the e2e config's webServer does, on port ${P.live.port || '<a free port outside the harness range>'} (strict: a busy port fails instead of moving), with the e2e config's fakes and rate limits off, under \`caffeinate -i\` on macOS, in the background with an explicit timeout (\`timeout 7200\` or the Bash tool's longest background timeout).\n` +
   `- CANARY before any task: the sign-in page is served; one sign-up completes; one mail is read from the mail catcher (null only when the product sends no mail). A canary that fails means the environment is broken: stop, report it in canary, and report no product findings from it.\n` +
@@ -803,7 +803,7 @@ const VERIFY = {
   },
 }
 const verifyPrompt = (arm, list) =>
-  `Verify every claim below from arm ${arm} of a product check, one verdict each, by index. Open the code at file:line in ${P.tree}${arm === 'C' ? ` or the screenshot or log under ${LIVE_DIR}` : ''} for each one; never verify from the claim's own words. Verdicts: true; false (the code or screenshot contradicts it); deliberate (the code, the surface contract or a doc says it was chosen — a question for the human, not a defect); misleading (the behaviour was chosen but it is shown or described wrongly). An inferred claim is verified in code or it is false. Set the severity yourself. ${FINDING_RULES}\n\n` +
+  `Verify every claim below from arm ${arm} of a product check, one verdict each, by index. Open the code at file:line in ${treeDir}${arm === 'C' ? ` or the screenshot or log under ${LIVE_DIR}` : ''} for each one; never verify from the claim's own words. Verdicts: true; false (the code or screenshot contradicts it); deliberate (the code, the surface contract or a doc says it was chosen — a question for the human, not a defect); misleading (the behaviour was chosen but it is shown or described wrongly). An inferred claim is verified in code or it is false. Set the severity yourself. ${FINDING_RULES}\n\n` +
   list.map(({ f, i }) => `[${i}] (${f.severity}, ${f.how}) task ${oneLine(f.task, 20)}, ${oneLine(f.role, 40)}, step ${oneLine(f.step, 80)}: ${oneLine(f.what, 400)} — where: ${oneLine(f.where, 200)}`).join('\n')
 
 const armResults = await pipeline(
