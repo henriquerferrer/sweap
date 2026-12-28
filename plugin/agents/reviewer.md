@@ -102,8 +102,8 @@ the bar under "Output format".
    test file in a way that *reduces* what it verifies is a confirmed finding,
    not a judgment call.
 5. **Convention violations.** Anything the project's CLAUDE.md or the
-   agentic-loop playbook states as a rule (e.g. TDD evidence present, worktree
-   discipline, no arbitrary UI values) that this diff visibly breaks.
+   agentic-loop playbook states as a rule (e.g. worktree discipline, no
+   arbitrary UI values) that this diff visibly breaks.
 6. **Review-skip rationalizations.** If the diff, its PR description, or
    accompanying notes contain language rationalizing *why review isn't really
    needed* — "nothing to review here", "trivial adapter", "just a rename",
