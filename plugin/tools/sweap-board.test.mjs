@@ -4,7 +4,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import http from "node:http";
-import { parseFrontmatter, parseList, readConfig, loadItems, refMatchesId, slugify, writeIdea, loadIdeas, loadSessions, sessionStats, resolveTestTarget, writeSession } from "./sweap-board.lib.mjs";
+import { execFileSync } from "node:child_process";
+import { parseFrontmatter, parseList, readConfig, loadItems, refMatchesId, slugify, writeIdea, loadIdeas, loadSessions, sessionStats, resolveTestTarget, writeSession, demoPossible } from "./sweap-board.lib.mjs";
 
 function fixture(files) {
   const dir = mkdtempSync(join(tmpdir(), "swb-"));
@@ -1464,6 +1465,59 @@ test("resolveTestTarget sorts milestones the index never lists AFTER the ones it
   const items = [mk("F1.1", "done"), mk("ZZ.1", "done")];
   const t = resolveTestTarget({ items, index: idx("F1"), sessions: [] });
   assert.equal(t.milestone, "ZZ", "unlisted sorts last, so it is the last complete one");
+});
+
+// demoPossible: a stack fact from committed files, so the demo reminders stay
+// quiet where /sweap:demo can never film. Every path is git-tracked unless the
+// fixture says otherwise.
+const pwDev = JSON.stringify({ name: "e2e", devDependencies: { "@playwright/test": "^1.61.0" } });
+function gitFixture(files, { untracked = [] } = {}) {
+  const dir = fixture(files);
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  const tracked = Object.keys(files).filter((f) => !untracked.includes(f));
+  if (tracked.length) execFileSync("git", ["add", "--", ...tracked], { cwd: dir });
+  return dir;
+}
+test("demoPossible: a web root and a web sub-package can film; a Go CLI and an app without the e2e package cannot", () => {
+  const shapes = [
+    ["web root", { "package.json": JSON.stringify({ dependencies: { next: "15" }, devDependencies: { "@playwright/test": "1.61.1" } }), "app/page.tsx": "" }, true],
+    ["Go root + e2e/ui sub-package", { "go.mod": "module x\n", "main.go": "package main\n", "e2e/ui/package.json": pwDev }, true],
+    ["Go CLI", { "go.mod": "module x\n", "cmd/x/main.go": "package main\n" }, false],
+    ["mobile app without the e2e package", { "package.json": JSON.stringify({ dependencies: { expo: "52" }, devDependencies: { jest: "29" } }), "app.json": "{}" }, false],
+  ];
+  for (const [name, files, want] of shapes) {
+    const dir = gitFixture(files);
+    try { assert.equal(demoPossible(dir), want, name); } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test("demoPossible reads only what git tracks: an untracked package.json, node_modules, other files and a broken file do not count", () => {
+  const cases = [
+    ["dependencies counts as much as devDependencies", { "package.json": JSON.stringify({ dependencies: { "@playwright/test": "1.61.0" } }) }, {}, true],
+    ["untracked", { "e2e/package.json": pwDev }, { untracked: ["e2e/package.json"] }, false],
+    ["committed node_modules", { "package.json": "{}", "node_modules/x/package.json": pwDev }, {}, false],
+    ["a name that only ends in package.json", { "mypackage.json": pwDev }, {}, false],
+    ["named but not a dependency", { "package.json": JSON.stringify({ scripts: { e2e: "@playwright/test" }, peerDependencies: { "@playwright/test": "*" } }) }, {}, false],
+    ["unparseable package.json beside a good one", { "a/package.json": "{ nope", "b/package.json": pwDev }, {}, true],
+    ["the CLI only, no test runner package", { "package.json": JSON.stringify({ devDependencies: { playwright: "1.61.0" } }) }, {}, false],
+    ["a UTF-8 byte-order mark (npm accepts one)", { "package.json": "\uFEFF" + pwDev }, {}, true],
+  ];
+  for (const [name, files, opt, want] of cases) {
+    const dir = gitFixture(files, opt);
+    try { assert.equal(demoPossible(dir), want, name); } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+  const plain = fixture({ "package.json": pwDev });
+  try { assert.equal(demoPossible(plain), false, "not a git repository"); } finally { rmSync(plain, { recursive: true, force: true }); }
+});
+
+test("demoPossible reads the whole repo from its top level: a staged file counts, one deleted from the working tree does not, a subdirectory sees its siblings", () => {
+  const dir = gitFixture({ "e2e/package.json": pwDev, "apps/api/main.go": "package main\n" });
+  try {
+    assert.equal(demoPossible(dir), true, "staged, never committed");
+    assert.equal(demoPossible(join(dir, "apps", "api")), true, "from a subdirectory");
+    rmSync(join(dir, "e2e", "package.json"));
+    assert.equal(demoPossible(dir), false, "tracked, but gone from the working tree");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("writeSession owns the format, and loadSessions round-trips it", () => {

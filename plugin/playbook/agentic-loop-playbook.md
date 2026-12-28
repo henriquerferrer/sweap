@@ -255,8 +255,9 @@ the commands the human should run; the board derives them. Then notify (when
 `notify: push`): merged PRs, each blocked item with `/sweap:unblock <id>`, each open
 hand-off with `/sweap:handoff <id>`. Delete the run file on `goal-met`,
 `frontier-empty` or `turns-exhausted`; keep it on `awaiting-human`. When the run
-finished a milestone (every item under it done), end your report to the human
-with one reminder line, never a question: `<M> is done: /sweap:demo <M> to
+finished a milestone (every item under it done) and `sweap-film --possible`,
+run now, prints `true`, end your report to the human with one reminder line,
+never a question: `<M> is done: /sweap:demo <M> to
 film what it delivered.`
 
 ### When this happens, read that

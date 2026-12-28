@@ -987,11 +987,25 @@ const SHAPES = [
   { name: "a Go service with a Dockerfile and an e2e package", files: ["go.mod", "go.sum", "cmd/server/main.go", "Dockerfile", "e2e/package-lock.json"], want: "present (5 files): Dockerfile, go.mod, go.sum, e2e/package-lock.json, cmd/server/main.go" },
   { name: "a JS workspace monorepo", files: ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "turbo.json", "apps/web/src/main.ts", "packages/ui/index.ts", "packages/ui/button.ts"], want: "present (6 files): package.json, pnpm-lock.yaml, pnpm-workspace.yaml, packages/ui/button.ts, packages/ui/index.ts, …" },
   { name: "a single package whose toolchain PR landed (stubs filled)", fill: true, files: ["package.json", "tsconfig.json", "test/status.test.ts"], want: "present (3 files): package.json, tsconfig.json, test/status.test.ts" },
+  // 0.63.0: shapes that read a false `none` before. Each new entry is the only evidence in its shape.
+  { name: "a Godot project with scenes and no script", files: ["project.godot", "scenes/main.tscn", "icon.svg"], want: "present (1 file): project.godot" },
+  { name: "Godot scripts without the project file", files: ["scripts/player.gd", "scenes/main.tscn"], want: "present (1 file): scripts/player.gd" },
+  { name: "an Unreal Blueprint-only project", files: ["Game.uproject", "Content/Maps/Main.umap", "Config/DefaultEngine.ini"], want: "present (1 file): Game.uproject" },
+  { name: "a Unity project before its first script", files: ["ProjectSettings/ProjectVersion.txt", "Assets/Scenes/Main.unity", "Packages/manifest.json"], want: "present (1 file): ProjectSettings/ProjectVersion.txt" },
+  // Infrastructure and notebooks lean to `none`: a product repo often starts with its hosting or an
+  // exploration before any app code, and a false `present` would skip the stack question.
+  { name: "infrastructure first (infra/*.tf) and a README", files: ["README.md", "infra/main.tf", "infra/variables.tf"], want: "none" },
+  { name: "an exploratory notebook in docs/research/", files: ["README.md", "docs/research/explore.ipynb"], want: "none" },
+  { name: "a .tf snippet in docs/", files: ["README.md", "docs/examples/deploy.tf"], want: "none" },
+  { name: "a ProjectVersion.txt outside ProjectSettings/", files: ["docs/ProjectVersion.txt"], want: "none" },
+  // The residue no list can see reads `none`; the verdict still asks while its gate recipes are stubs (whether its files earn a Keep option is the Keep rule's call, not this list's).
+  { name: "a markdown-only site kept in docs/", files: ["docs/_config.yml", "docs/index.md", "docs/about.md"], want: "none" },
 ];
 for (const s of SHAPES) {
   test(`stack-state, ${s.name}: ${s.want.split(":")[0]}`, () => {
     const r = state(shape(s));
     assert.equal(r.line, s.want, r.files.join("\n"));
+    assert.equal(r.ask, s.fill ? "ask: no (recipes filled)" : ASK_STUBS, "every shape is scaffolded, so its gate recipes decide");
     assert.equal(r.exit, 0);
   });
 }
@@ -1092,11 +1106,11 @@ test("bin/sweap-setup stack-state runs through the wrapper with CLAUDE_PLUGIN_RO
   const d = shape({ files: [] });
   const none = spawnSync(BIN, ["stack-state"], { cwd: d, encoding: "utf8", env });
   assert.equal(none.status, 0, none.stderr);
-  assert.equal(none.stdout, "none\n");
+  assert.equal(none.stdout, "none\nask: yes (stubs: lint, typecheck, test, e2e)\n");
   put(d, "main.py");
   const present = spawnSync(BIN, ["stack-state"], { cwd: d, encoding: "utf8", env });
   assert.equal(present.status, 0, present.stderr);
-  assert.equal(present.stdout, "present (1 file): main.py\n");
+  assert.equal(present.stdout, "present (1 file): main.py\nask: yes (stubs: lint, typecheck, test, e2e)\n");
   const nogit = spawnSync(BIN, ["stack-state"], { cwd: tmp("nogit-bin-"), encoding: "utf8", env });
   assert.equal(nogit.status, 1);
   assert.equal(nogit.stdout, "unknown (this folder is not a git repository)\n");
@@ -1110,57 +1124,244 @@ const flatText = (s) => s.replace(/\s+/g, " ");
 const RMD = flatText(readFileSync(join(PLUGIN, "commands", "roadmap.md"), "utf8"));
 const ASK_LINE = "No stack yet? It is the owner's call: /sweap:roadmap asks it (unattended, file a direction note). Never pick one yourself.";
 const sentences = (t) => t.split(/(?<=[.:;!?])\s+/);
+// 0.63.0: whether to ask is code (stack-state's line plus one open-PR check), stated once and exactly.
+const ASK_WHEN = "Then run `sweap-setup stack-state` (a plugin command on the Bash PATH), and ask the stack question exactly when its second line starts `ask: yes`.";
+const NO_STUBS = "On `ask: no`, the repo already has a stack: name it in one line from the printed paths, or from the justfile recipes when line 1 is `none`, and ask nothing.";
+const NEVER = "Whether the stack is asked is decided by code, in this order, never by you.";
+const LIST_PRS = "First list the toolchain PRs: `gh pr list --head sweap/toolchain --state all --json number,state`.";
+const GH_FAIL = "If that command fails (any non-zero exit: offline, signed out, no GitHub remote), stop and report its error.";
+const OPEN_PR = "If one is OPEN, the stack was already answered: name it from that PR's body, ask nothing, and see the toolchain rule in step 3, which covers that PR.";
+const FF = "Otherwise bring this checkout up to date, so a toolchain PR merged since the last run is read: `git fetch origin`, then `git merge --ff-only origin/<default branch>`; if git cannot fast-forward, stop and report its message (never reset, stash or force).";
+const CLOSED = "A toolchain PR closed without merging means the person rejected that answer: the stack counts as not answered, and the question names the rejected stack.";
+// Wording that would hand the ask/no-ask decision back to the model (0.63's first draft had both directions).
+const OVERRIDE = /did not recognise|treat it as `present`|open no toolchain PR|already show a stack|the person answers that|unless you|use your judg|if you think|at your discretion|asked and chosen|only on `none`/i;
+const KEEP_RULE = "Read the printed paths and the files git lists only to write the options: the first, recommended option is \"Keep <stack> (<paths>)\" only when those files hold the product's own code: an app's manifest or build file, or its source, recognised or not. A helper or setup script, a sample or mockup page, a container file, or infrastructure code on its own is not the product's stack: it never becomes a Keep option, and the recommendation comes from the product's needs as for an empty repo. A Keep option names tools only for the recipes still stubbed.";
+const RECOMMEND = "A recommendation must come from what the repo already holds (a Keep option) or what this decide phase settled about the product (its platform, users, data, hosting), never from habit and never from what sweap itself can run. When there is no Keep option and what was settled singles out a stack, that option comes first, marked recommended, with that reason.";
+const NO_PICK = "When it does not, mark no option recommended, make the options genuinely different stacks that fit what was settled, list them in alphabetical order of their main language (so no stack gets the first place by default), and say in the question that nothing settled so far picks one.";
+const ORDER = "The order, in one rule: a Keep option counts as what the repo already settled, so it comes first and is the recommended one; otherwise a stack what this decide phase settled singles out comes first, marked recommended; otherwise none is marked recommended and the options go in alphabetical order of their main language; and \"You pick\" takes the first option in whichever order applies.";
+const YOU_PICK = "\"You pick\" is an answer: take that first option, and say in the toolchain PR that it was delegated and which rule put it first.";
+const RUN_FACT = "which options keep the parts of sweap that run the product working: `/sweap:demo` needs a Node `@playwright/test` 1.61 or newer e2e package against the app on localhost; the product check's live arm needs a Node `@playwright/test` e2e harness of any version; a web app tested another way (another language's port of that library, another browser tool) keeps neither; on other platforms the product check reads the code only and the UI audit records `ui.skipped`.";
+
+// The version the stack question states is the one the demo recorder refuses below.
+test("/sweap:roadmap: the stack question's minimum version is film.sh's", () => {
+  const film = readFileSync(join(PLUGIN, "skills", "demo", "film.sh"), "utf8");
+  const m = film.match(/\[ "\$major" -lt (\d+) \] \|\| \{ \[ "\$major" -eq \1 \] && \[ "\$minor" -lt (\d+) \]; \}/);
+  assert.ok(m, "film.sh's version check has the shape this test reads");
+  const said = RUN_FACT.match(/`\/sweap:demo` needs a Node `@playwright\/test` (\d+)\.(\d+) or newer/);
+  assert.deepEqual([said[1], said[2]], [m[1], m[2]], "the floor is the demo's");
+  assert.equal((RUN_FACT.match(/\d+\.\d+ or newer/g) || []).length, 1, "and only the demo has one: the live arm checks no version");
+  assert.ok(RMD.includes(RUN_FACT));
+  // The fact and the live arm's gate tell the same truth: only a Node @playwright/test harness is driven.
+  const pc = readFileSync(join(PLUGIN, "workflows", "product-check.js"), "utf8");
+  assert.ok(pc.includes("ok only when ALL hold: a Node \\`@playwright/test\\` e2e harness (the live arm drives only through it)"), "the gate names the harness the arm drives");
+  assert.ok(!/or equivalent\) e2e harness/.test(pc), "no 'or equivalent' harness");
+  assert.match(pc, /headless Chromium from the project's installed @playwright\/test/);
+});
 
 test("/sweap:roadmap: the order is stated once, at the top of step 1", () => {
   const decide = RMD.slice(RMD.indexOf("1. **Decide**"), RMD.indexOf("2. **Cross-check**"));
-  assert.ok(decide.startsWith("1. **Decide** — with the human. The order of this command is fixed: decide (the stack, when it is asked, is its last question) → cross-check → reconcile → the toolchain PR (only when the stack was asked) → the plan PR."));
+  assert.ok(decide.startsWith("1. **Decide** — with the human. The order of this command is fixed: decide (the stack, when it is asked, is its last question) → cross-check → reconcile → the toolchain PR (when the stack question was answered, or one is open) → the plan PR."));
   assert.match(decide, /Lock the core decisions and draft items \(after the stack question, when there is one: the end of this step\)/);
+  assert.ok(flatText(decide).includes("Read before you ask: never ask what the repo already answers (the stack question is the exception: code decides it, step 1's last paragraph)."), "the general rule points at the stack rule");
 });
 
-test("/sweap:roadmap: the stack paragraph is the LAST text of the decide step, asked only on `none`, as one whole-stack question with no house defaults", () => {
+test("/sweap:roadmap: the stack paragraph is the LAST text of the decide step, asked by code's condition, as one whole-stack question with no house defaults", () => {
   const decide = RMD.slice(RMD.indexOf("1. **Decide**"), RMD.indexOf("2. **Cross-check**")).trimEnd();
   const at = decide.indexOf("**The stack comes last.**");
   assert.ok(at > decide.indexOf("If the milestone is UI-heavy") && at > decide.indexOf("Ask, explicitly, what in this milestone is NOT an agent's to do"), "after every other decide block");
   const st = decide.slice(at);
   assert.ok(st.endsWith("Any `unknown (…)` output: stop and report the reason it gives."), "nothing follows the stack paragraph inside step 1");
   assert.equal(st.match(/\*\*/g).length, 2, "no other bold block inside it, so no later block hides in the paragraph");
-  assert.match(st, /Run `sweap-setup stack-state` \(a plugin command on the Bash PATH\)/);
+  assert.match(st, /run `sweap-setup stack-state` \(a plugin command on the Bash PATH\)/);
   assert.ok(!/CLAUDE_PLUGIN_ROOT[^`]*stack-state/.test(RMD), "never through ${CLAUDE_PLUGIN_ROOT}, which is unset in a model's Bash call");
-  assert.match(st, /On `present \(<n> files\): <paths>` the repo already has a stack: name it in one line from those paths and ask nothing\./);
-  assert.match(st, /On `none`, first look for an open toolchain PR \(`gh pr list --head sweap\/toolchain --state open`\): if there is one, the stack was already answered; name it from that PR's body and ask nothing\./);
-  assert.match(st, /Otherwise the stack is the LAST decide question, asked after every other one and before any item is drafted: ONE `AskUserQuestion` whose options are each a whole stack, covering only the parts this product needs/);
-  assert.match(st, /hosting only if the product is hosted\), with the unit and e2e tools named inside each option, never asked apart\./);
-  assert.match(st, /The recommended option comes first, its reason tied to what this decide phase settled about the product; every option names its trade-off, and the question says, as a fact and not a preference, which options keep `\/sweap:demo` working \(it films through a Playwright e2e package\)\./);
+  assert.ok(st.includes(NEVER));
+  assert.ok(st.includes("with the unit and e2e tools named inside each option, never asked apart, and every option names a tool for every recipe the second line lists."), "every option names a tool for every listed recipe");
+  assert.ok(st.includes(ORDER), "one precedence rule for the first place");
+  assert.match(st, /The stack question is the LAST decide question, asked after every other one and before any item is drafted: ONE `AskUserQuestion` whose options are each a whole stack, covering only the parts this product needs/);
+  assert.ok(st.includes(KEEP_RULE), "the model writes the options, nothing more; a Keep option only for the product's own code");
+  assert.ok(!/when they show a stack, recognised or not, the first, recommended option/.test(st), "the old Keep wording, which fired on incidental files");
+  assert.ok(st.includes("A README, CLAUDE.md or other doc may shape the recommendation; it never skips the question."), "prose never skips");
+  assert.ok(st.includes("The question text says: \"If the repo already is a stack the options miss, answer Other and name it.\""), "\"already X\" goes through Other");
+  assert.ok(!/It already is <stack>|"It already is/.test(st), "no fixed placeholder option");
+  assert.ok(st.includes(RECOMMEND), "a recommendation only from what was settled, never from what sweap can run");
+  assert.ok(st.includes(NO_PICK), "nothing settled: no option recommended, alphabetical order");
+  assert.ok(st.includes("Every option names its trade-off, and, inside each option's trade-off only, the question says as a fact " + RUN_FACT), "the run-the-product fact, word for word, inside the trade-off");
+  assert.ok(!/The recommended option comes first|take the recommendation and/.test(st), "no sentence assumes there is always a recommendation");
   assert.match(st, /Each pick says where it came from: the product's need .*what the repo already holds, or the person's own instructions \(a preference they wrote down is theirs: honour it and say so\)\./);
   assert.match(st, /sweap has no preferred tools: never recommend from habit, and never suggest writing preferences down\./);
-  assert.match(st, /"You pick" is an answer: take the recommendation and say in the toolchain PR that it was delegated\./);
+  assert.ok(st.includes(YOU_PICK), "\"you pick\" with no recommendation takes the first in alphabetical order");
 });
 
-test("/sweap:roadmap: a repo that has a stack is never asked: no sentence about `present` asks or confirms anything", () => {
+test("/sweap:roadmap: the ask condition is stated once and exactly, and nothing lets the model change it", () => {
   const decide = RMD.slice(RMD.indexOf("1. **Decide**"), RMD.indexOf("2. **Cross-check**"));
-  for (const sn of sentences(decide).filter((x) => /`present/.test(x))) assert.ok(!/AskUserQuestion|confirm|\bask(?! nothing)|question/i.test(sn), sn);
-  assert.equal((decide.match(/AskUserQuestion/g) || []).length, 1, "one AskUserQuestion in step 1, the none branch's");
   const st = decide.slice(decide.indexOf("**The stack comes last.**"));
-  assert.ok(st.indexOf("AskUserQuestion") > st.indexOf("On `none`"), "and it sits in the none branch");
+  // B1: the PR list (all states), its failure, the open case, the fast-forward, the closed case, then stack-state.
+  const steps = [["never by you", NEVER], ["list PRs", LIST_PRS], ["gh fails", GH_FAIL], ["open PR", OPEN_PR], ["fast-forward", FF], ["closed PR", CLOSED], ["ask when", ASK_WHEN], ["ask: no", NO_STUBS]];
+  for (const [name, text] of steps) assert.equal(st.split(text).length - 1, 1, name);
+  for (let i = 1; i < steps.length; i++) assert.ok(st.indexOf(steps[i - 1][1]) < st.indexOf(steps[i][1]), `${steps[i - 1][0]} before ${steps[i][0]}`);
+  assert.ok(st.indexOf(NO_STUBS) < st.indexOf("AskUserQuestion"), "the decision comes before the question");
+  assert.ok(!/--state open/.test(RMD), "the PR list reads every state, so a merged toolchain PR is seen");
+  // The no-ask sentences ask nothing; the only sentence that asks is the condition's.
+  for (const sn of [OPEN_PR, FF, NO_STUBS]) for (const piece of sentences(sn.replace(/`[^`]*`/g, "``"))) assert.ok(!/AskUserQuestion|confirm|\bask(?! nothing)|question/i.test(piece), piece);
+  assert.equal((decide.match(/AskUserQuestion/g) || []).length, 1, "one AskUserQuestion in step 1");
+  assert.equal((st.match(/`ask: yes`/g) || []).length, 1, "the verdict that asks appears once, in the condition");
+  assert.equal((st.match(/`ask: no`/g) || []).length, 1, "and the one that does not, once, in its negation");
+  assert.ok(!/; stubs:|`none`, or `present/.test(st), "the paragraph reads the verdict, never re-derives it from line 1");
+  for (const t of [st, RMD]) assert.ok(!OVERRIDE.test(t), `model-override wording: ${(t.match(OVERRIDE) || [])[0]}`);
 });
 
 test("/sweap:roadmap: the critic gets the stack decision, so it never asks again", () => {
   const cc = RMD.slice(RMD.indexOf("2. **Cross-check**"), RMD.indexOf("3. **Reconcile**"));
-  assert.match(cc, /Its brief carries the stack decision: the stack the human chose \(or "asked; the human delegated: <stack>"\), or "the repo already has one: <paths>", so the critic never asks it again\./);
+  assert.ok(flatText(cc).includes('Its brief carries the stack decision: the stack the human chose (or "asked; the human delegated: <stack>"), "answered in the open toolchain PR <n>: <stack>", "the repo already has one: <paths>", or "the repo already has one, from its justfile recipes: <recipes>", so the critic never asks it again.'), "every outcome has a form");
   const lens = readFileSync(join(PLUGIN, "skills", "milestone-cross-check", "SKILL.md"), "utf8");
-  assert.match(lens, /^- the stack decision from the decide phase \(what the human chose, that they\n {2}delegated it, or that the repo already has one; lens 11 reads it\),$/m);
-  assert.match(lens, /^11\. \*\*Stack\.\*\* Only when the brief records no stack decision AND `sweap-setup stack-state` prints `none`: flag the stack as a fork; recommend from the product's needs, never from habit\.$/m);
+  assert.match(lens, /^- the stack decision from the decide phase \(what the human chose, that they\n {2}delegated it, that the open toolchain PR answered it, or that the repo already\n {2}has one, from its paths or its justfile recipes; lens 11 reads it\),$/m);
+  assert.match(lens, /^11\. \*\*Stack\.\*\* Only when the brief records no stack decision AND `sweap-setup stack-state`'s second line is `ask: yes \(…\)`: flag the stack as a fork; recommend from the product's needs, never from habit\.$/m);
 });
 
-test("/sweap:roadmap: the toolchain lands in its own human-merged PR, after reconcile and before the plan PR, green on real smoke tests", () => {
-  const rec = RMD.slice(RMD.indexOf("3. **Reconcile**"), RMD.indexOf("4. **Merge + clean up**"));
-  assert.match(rec, /\*\*When the stack was asked, the toolchain lands first, in its own PR\*\*, on the branch `sweap\/toolchain` \(a re-run finds it there\), opened after reconcile, since a reconcile answer can still change what the product needs\./);
-  assert.match(rec, /Its body names the chosen stack and where each pick came from\./);
-  assert.match(rec, /the framework's own starter file\(s\) and one real smoke test per recipe it fills, so lint, typecheck, test and e2e go green honestly\. No product feature, and no flag that passes on zero tests \(`--passWithNoTests`, `--pass-with-no-tests`, `passWithNoTests: true`\)\./);
+test("/sweap:roadmap: the toolchain lands in its own human-merged PR when the question was answered and stubs remain, or a toolchain PR is open; after reconcile and before the plan PR, green on real smoke tests", () => {
+  const rec = flatText(RMD.slice(RMD.indexOf("3. **Reconcile**"), RMD.indexOf("4. **Merge + clean up**")));
+  assert.ok(rec.includes("**When the stack question was answered, or a toolchain PR is open, the toolchain lands first, in its own PR**."), "the rule covers a re-run with the PR open");
+  assert.ok(rec.includes("When the question was answered in this run (an option, Other, or a delegated \"you pick\") and stub or missing recipes remain (`sweap-setup check --offline` still prints its `stubs` fact as a WARN), open it on the branch `sweap/toolchain` after reconcile, since a reconcile answer can still change what the product needs."), "the answered trigger, word for word");
+  assert.ok(rec.includes("When a `sweap/toolchain` PR is already open (a re-run), push any change this run makes to the toolchain to that PR, never open a second, and wait for it as below."), "the open-PR case is reachable");
+  assert.equal((RMD.match(/the toolchain lands first/g) || []).length, 1, "one toolchain-PR rule");
+  assert.ok(flatText(RMD).includes("the toolchain PR (when the stack question was answered, or one is open) → the plan PR."), "the order line agrees");
+  assert.ok(rec.includes("Its body names the answered stack and where each pick came from."));
+  assert.ok(rec.includes("It fills the stubbed recipes with the answered stack's tools and adds any gate recipe the justfile lacks."), "missing recipes are added");
+  assert.ok(rec.includes("When an Other answer named no tool for a recipe, it uses what the named stack or framework sets up itself, and the PR body lists each such pick as \"not named in the answer: <recipe> → <tool>, from <stack>'s own setup\": the human merges this PR, so they see every one. There is no second stack question."), "a part nobody named: the stack's own setup, listed, never a second question");
+  assert.ok(!/is asked, never picked/.test(RMD), "the old second-question sentence is gone");
+  assert.ok(rec.includes("A gate recipe this product honestly has nothing to run for gets a body of `true` under a comment `# not applicable: <reason>`."), "the declared not-applicable form");
+  assert.ok(rec.includes("It adds only what those recipes need to pass honestly: the stack's manifest and lockfile when the repo has none, the tools' config, the justfile recipes, the ci.yml toolchain steps, the framework's own starter file(s) and one real smoke test per recipe it fills"));
+  assert.match(rec, /one real smoke test per recipe it fills, so lint, typecheck, test and e2e go green honestly\. No product feature, and no flag that passes on zero tests \(`--passWithNoTests`, `--pass-with-no-tests`, `passWithNoTests: true`\)\./);
   assert.match(rec, /Open the plan PR only once it is on main: until then the plan PR's CI runs the stubs and cannot go green\./);
   assert.match(rec, /It touches `\.github\/`, so a human merges it \(the plan PR still merges without one, step 4\): run `sweap-merge watch <n>`, which checks everything else and then denies with the exact `!` merge line; give the human that line, and once it lands run `sweap-merge watch <n>` again, which sees the merge and cleans up\./);
   const gate = readFileSync(join(PLUGIN, "hooks", "pre-merge-gate.sh"), "utf8");
   assert.ok(gate.includes("In a /sweap:handoff or /sweap:unblock walk, and for the toolchain PR of /sweap:roadmap (it has no item), the human is at the prompt"), "the gate's deny hands the ! line over for the toolchain PR too");
+});
+
+// The justfile reading behind the verdict and the check's `stubs` fact (the stack review's shapes).
+const GATES_OK = "lint:\n    go vet ./...\ntypecheck:\n    go build ./...\ntest:\n    go test ./...\ne2e:\n    go test ./e2e/...\n";
+const STUBL = (n) => `    echo "${n}: <fill in for your stack>" && exit 1`;
+function verdictOf(justfile, files = {}) {
+  const d = shape({ files: ["main.go"], commit: false });
+  if (justfile === null) rmSync(join(d, "justfile")); else writeFileSync(join(d, "justfile"), justfile);
+  for (const [rel, text] of Object.entries(files)) put(d, rel, text);
+  return state(d).ask;
+}
+test("justfile reading: a default parameter is still a recipe header (S1)", () => {
+  assert.equal(verdictOf(GATES_OK.replace("e2e:\n    go test ./e2e/...", `e2e browser="chromium":\n${STUBL("e2e")}`)), "ask: yes (stubs: e2e)", "the stub is the e2e recipe's");
+  assert.equal(verdictOf(GATES_OK.replace("test:\n    go test ./...", `test filter="":\n${STUBL("test")}`)), "ask: yes (stubs: test)", "never credited to the recipe above");
+  assert.equal(verdictOf(GATES_OK.replace("e2e:", 'e2e browser="chromium":')), "ask: no (recipes filled)", "a filled recipe with a default");
+  assert.equal(verdictOf("x := 'a'\nexport Y := 'b'\nset shell := [\"bash\", \"-uc\"]\nalias t := test\n" + GATES_OK), "ask: no (recipes filled)", "assignments are not headers");
+});
+test("justfile reading: an echo that chains a real command, or a comment that quotes the stub, is filled; echo-only, a bare exit 1 and false are stubs (S2, N1, N2)", () => {
+  for (const body of ['echo "==> lint" && go vet ./...', "printf 'linting\\n' && go vet ./...", "echo start; go vet ./...", 'go vet ./...  # was: echo "<fill in for your stack>" && exit 1'])
+    assert.equal(verdictOf(GATES_OK.replace("    go vet ./...", `    ${body}`)), "ask: no (recipes filled)", body);
+  for (const body of ['echo "TODO lint"; exit 1', "exit 1", "false", 'echo "lint: later"', "true", 'echo "a && b; c"'])
+    assert.equal(verdictOf(GATES_OK.replace("    go vet ./...", `    ${body}`)), "ask: yes (stubs: lint)", body);
+});
+test("justfile reading: a declared not-applicable gate, or an alias to a real recipe, is filled (S3)", () => {
+  const na = (comment, body = "true") => GATES_OK.replace("e2e:\n    go test ./e2e/...", `e2e:\n    ${comment}\n    ${body}`);
+  assert.equal(verdictOf(na("# not applicable: a library with no UI")), "ask: no (recipes filled)");
+  assert.equal(verdictOf(na("# not applicable: a library with no UI", "@true")), "ask: no (recipes filled)");
+  assert.equal(verdictOf(na("# not applicable: none")), "ask: yes (stubs: e2e)", "a reason shorter than 8 characters is no reason");
+  assert.equal(verdictOf(na("# nothing to do")), "ask: yes (stubs: e2e)", "true without the declaration is a stub");
+  assert.equal(verdictOf(na("# not applicable: a library with no UI", 'echo "no e2e"')), "ask: yes (stubs: e2e)", "the form is a body of true, nothing else");
+  assert.equal(verdictOf(GATES_OK.replace("lint:\n    go vet ./...", "alias lint := vet\nvet:\n    go vet ./...")), "ask: no (recipes filled)", "an alias to a real recipe");
+  assert.equal(verdictOf(GATES_OK.replace("lint:\n    go vet ./...", `alias lint := vet\nvet:\n${STUBL("vet")}`)), "ask: yes (stubs: lint)", "an alias to a stub");
+  const tmpl = readFileSync(join(PLUGIN, "templates", "justfile"), "utf8").replace(/^# ?/gm, "");
+  assert.ok(flatText(tmpl).includes("A gate recipe this project honestly has nothing to run for: a body of `true` under `# not applicable: <reason>`."), "the template documents the form");
+});
+test("justfile reading: a gate recipe of dependencies is a stub when any recipe in its chain is; cycles end (S4)", () => {
+  assert.equal(verdictOf(GATES_OK.replace("lint:\n    go vet ./...", `lint: lint-go\nlint-go:\n${STUBL("lint")}`)), "ask: yes (stubs: lint)", "one level");
+  assert.equal(verdictOf(GATES_OK.replace("lint:\n    go vet ./...", `lint: lint-a lint-b\nlint-a:\n    go vet ./...\nlint-b: lint-c\nlint-c:\n    echo nothing`)), "ask: yes (stubs: lint)", "two levels, second dependency");
+  assert.equal(verdictOf(GATES_OK.replace("lint:\n    go vet ./...", "lint: (vet \"x\") && fmt\nvet arg:\n    go vet {{ arg }}\nfmt:\n    gofmt -l .")), "ask: no (recipes filled)", "parameterised and post dependencies, all real");
+  assert.equal(verdictOf(GATES_OK.replace("lint:\n    go vet ./...", "lint: a\na: b\nb: a\n")), "ask: no (recipes filled)", "a cycle ends; nothing in it is a stub");
+  assert.equal(verdictOf(GATES_OK.replace("lint:\n    go vet ./...", "lint: nowhere\n")), "ask: yes (stubs: lint)", "a dependency that does not exist fails just, so it is a stub");
+});
+test("justfile reading: import, import? and mod are read; an include that cannot be read never reads `ask: no` (S5)", () => {
+  const gates = GATES_OK.replace("    go vet ./...", STUBL("lint"));
+  assert.equal(verdictOf("import 'just/gates.just'\n", { "just/gates.just": gates }), "ask: yes (stubs: lint)", "import, relative to the justfile");
+  assert.equal(verdictOf("import 'just/gates.just'\n", { "just/gates.just": "import 'more.just'\n", "just/more.just": GATES_OK }), "ask: no (recipes filled)", "nested, relative to the importing file");
+  assert.equal(verdictOf("import? 'local.just'\n" + GATES_OK), "ask: no (recipes filled)", "an optional import that is absent is fine");
+  assert.equal(verdictOf("import 'just/gone.just'\n" + GATES_OK), "ask: yes (unreadable import: just/gone.just)");
+  assert.equal(verdictOf("mod gates\n\nci-local:\n    just gates::lint\n", { "gates.just": gates }), "ask: yes (stubs: lint)", "mod name.just");
+  assert.equal(verdictOf("mod gates\n", { "gates/mod.just": GATES_OK }), "ask: no (recipes filled)", "mod name/mod.just");
+  assert.equal(verdictOf("mod gates\n" + GATES_OK), "ask: yes (unreadable import: gates.just)", "a mod with no file");
+  assert.equal(verdictOf("import 'a.just'\n", { "a.just": "import 'justfile'\n" + GATES_OK }), "ask: no (recipes filled)", "an import cycle ends");
+});
+test("justfile reading: a justfile missing a gate recipe asks (CI runs every one); stubs and missing are listed together (N7)", () => {
+  assert.equal(verdictOf(GATES_OK.replace("e2e:\n    go test ./e2e/...\n", "")), "ask: yes (missing: e2e)");
+  assert.equal(verdictOf(GATES_OK.replace("e2e:\n    go test ./e2e/...\n", "").replace("    go vet ./...", STUBL("lint"))), "ask: yes (stubs: lint; missing: e2e)");
+  assert.equal(verdictOf(null), "ask: no (stack present)", "no justfile at all: line 1 decides");
+});
+test("check's stubs fact reads the same justfile as the verdict", () => {
+  const d = filledProject({ commit: false });
+  const p = join(d, "justfile");
+  const filled = readFileSync(p, "utf8");
+  const stubsOf = () => lineOf(runCheck({ cwd: d, offline: true, pluginsDir: pluginsDir(INSTALLED) }), "stubs");
+  writeFileSync(p, filled.replace("lint:\n", "lint: lint-js\n\nlint-js:\n    echo \"lint: <fill in for your stack>\" && exit 1\n\nlint-old:\n"));
+  assert.match(stubsOf(), /^WARN\s+stubs: justfile recipe\(s\) lint still `exit 1` on the template stub/, "a stub in the dependency chain");
+  writeFileSync(p, filled.replace(/^e2e \*args:\n.*\n.*\n/m, ""));
+  assert.match(stubsOf(), /^WARN\s+stubs: justfile has no e2e recipe\(s\), and CI runs every gate recipe\./, "a missing gate recipe");
+  writeFileSync(p, filled.replace(/^(e2e \*args:\n)(.*\n)(.*\n)/m, "$1    # not applicable: a command-line tool with no browser\n    true\n"));
+  assert.match(stubsOf(), /^PASS\s+stubs/, "the declared not-applicable form");
+});
+
+// stack-state's second line: the verdict /sweap:roadmap obeys. Where the justfile defines gate recipes
+// they decide; otherwise line 1 does; `unknown` has no verdict.
+const ASK_STUBS = "ask: yes (stubs: lint, typecheck, test, e2e)";
+test("stack-state's verdict: the gate recipes decide whenever the justfile defines them, whatever line 1 says", () => {
+  const filled = { lint: "cargo clippy", typecheck: "cargo check", test: "cargo test {{ args }}", e2e: "cargo test --test e2e {{ args }}" };
+  const fillSome = (d, names) => {
+    const jf = join(d, "justfile");
+    writeFileSync(jf, readFileSync(jf, "utf8").replace(/^(\s+)echo "(\w+): <fill in for your stack>" && exit 1$/gm, (m, ind, name) => names.includes(name) ? ind + filled[name] : m));
+  };
+  const d = shape({ files: ["src/main.rs"], commit: false });
+  assert.deepEqual([state(d).line, state(d).ask], ["present (1 file): src/main.rs", ASK_STUBS], "present + stubs: ask");
+  fillSome(d, ["lint", "test"]);
+  assert.equal(state(d).ask, "ask: yes (stubs: typecheck, e2e)", "only the recipes still stubbed, in gate order");
+  fillSome(d, ["typecheck", "e2e"]);
+  assert.equal(state(d).ask, "ask: no (recipes filled)", "present + filled: no");
+  const jf = join(d, "justfile");
+  // A gate recipe that only echoes is a stub too; the optional services recipes, which only echo by design, are not.
+  writeFileSync(jf, readFileSync(jf, "utf8").replace("    cargo check", '    echo "typecheck: nothing yet"'));
+  assert.equal(state(d).ask, "ask: yes (stubs: typecheck)");
+  assert.match(readFileSync(jf, "utf8"), /services-up:\n\s+# <fill in for your stack>\n\s+echo "services-up: <fill in for your stack>"\n/, "the services stubs are still there, and not counted");
+  // A recipe with a real line that still runs the template's `exit 1` stub is a stub as well.
+  writeFileSync(jf, readFileSync(jf, "utf8").replace("    cargo clippy", '    cargo fmt --check\n    echo "lint: <fill in for your stack>" && exit 1'));
+  assert.equal(state(d).ask, "ask: yes (stubs: lint, typecheck)");
+  // `none` with stubs asks; `none` with every gate recipe filled does not (a stack the evidence list misses).
+  const n = shape({ files: [], commit: false });
+  assert.deepEqual([state(n).line, state(n).ask], ["none", ASK_STUBS], "none + stubs: ask");
+  fillSome(n, ["lint", "typecheck", "test", "e2e"]);
+  assert.deepEqual([state(n).line, state(n).ask], ["none", "ask: no (recipes filled)"], "none + filled: no");
+});
+
+test("stack-state's verdict: only a repo with no justfile at all lets line 1 decide; `unknown` prints none", () => {
+  const n = shape({ files: [], commit: false });
+  rmSync(join(n, "justfile"));
+  assert.deepEqual([state(n).line, state(n).ask], ["none", "ask: yes (no stack evidence)"], "no justfile, none");
+  put(n, "main.go");
+  assert.deepEqual([state(n).line, state(n).ask], ["present (1 file): main.go", "ask: no (stack present)"], "no justfile, present");
+  writeFileSync(join(n, "justfile"), "default:\n    just --list\n\nrelease:\n    ./release.sh\n");
+  assert.equal(state(n).ask, "ask: yes (missing: lint, typecheck, test, e2e)", "a justfile with no gate recipe: CI runs every one, so they are missing");
+  rmSync(join(n, "main.go"));
+  assert.equal(state(n).ask, "ask: yes (missing: lint, typecheck, test, e2e)", "whatever line 1 says");
+  const u = state(tmp("nogit-verdict-"));
+  assert.equal(u.state, "unknown");
+  assert.equal(u.ask, undefined, "no verdict on unknown");
+});
+
+// The refuters' s31/s32 shapes: after the toolchain PR merged, a stack the evidence list misses (Gleam)
+// and one it sees (Go) are never asked again.
+test("stack-state's verdict after a toolchain landed: Gleam (line 1 `none`) and Go (line 1 `present`) both read `ask: no`", () => {
+  const real = "lint:\n    {L}\ntypecheck:\n    {T}\ntest:\n    {U}\ne2e:\n    {E}\n";
+  const gleam = shape({ files: ["gleam.toml", "src/app.gleam", "README.md"], commit: false });
+  writeFileSync(join(gleam, "justfile"), real.replace("{L}", "gleam format --check").replace("{T}", "gleam check").replace("{U}", "gleam test").replace("{E}", "gleam test"));
+  assert.deepEqual([state(gleam).line, state(gleam).ask], ["none", "ask: no (recipes filled)"]);
+  const go = shape({ files: ["go.mod", "cmd/main.go"], commit: false });
+  writeFileSync(join(go, "justfile"), real.replace("{L}", "go vet ./...").replace("{T}", "go build ./...").replace("{U}", "go test ./...").replace("{E}", "go test ./e2e/..."));
+  assert.deepEqual([state(go).line, state(go).ask], ["present (2 files): go.mod, cmd/main.go", "ask: no (recipes filled)"]);
 });
 
 test("the ask rule is ONE identical line wherever the agent reads it: justfile, ci.yml, init.md, the stubs WARN, the scaffold TODO", () => {
@@ -1185,8 +1386,9 @@ test("the ask rule is ONE identical line wherever the agent reads it: justfile, 
 // stack), and the a11y gates are written in terms of it.
 const BIAS = /\b(React|Next\.js|NextJS|Nuxt|Vue|Svelte|SvelteKit|Angular|SolidJS|Remix|Astro|Express|Fastify|Hono|NestJS|Django|Flask|FastAPI|Rails|Laravel|Spring Boot|Phoenix|TanStack|Vite|Webpack|Expo|Flutter|React Native|Electron|Tauri|Vercel|Netlify|Cloudflare|Fly\.io|Heroku|Railway|AWS|GCP|Azure|Supabase|Firebase|Postgres|PostgreSQL|MySQL|SQLite|MongoDB|Redis|Prisma|Drizzle|Tailwind|shadcn|Radix|MUI|Chakra|Bootstrap|Vitest|vitest|Jest|jest|Mocha|pytest|Playwright|playwright|Cypress|Puppeteer|Selenium|npm|npx|pnpm|Yarn|yarn|Bun|pip|Poetry|cargo|Composer|ESLint|eslint|Biome|biome|Prettier|prettier|Ruff|ruff|mypy|Flake8|Clippy|clippy|gofmt|RuboCop|tsc|Turborepo|turbo|Docker|TypeScript|JavaScript|Python|Rust|Ruby|Kotlin|Golang|setup-node|setup-python)\b/;
 const BIAS_EXCEPTIONS = [
-  // /sweap:demo films only through a Playwright e2e package: the stack question states it as a fact.
-  { file: "commands/roadmap.md", line: "through a Playwright e2e package", term: "Playwright" },
+  // /sweap:demo and the live arm run only through a Node @playwright/test package: the stack question states it as a fact.
+  { file: "commands/roadmap.md", line: "`/sweap:demo` needs a Node `@playwright/test` 1.61", term: "playwright" },
+  { file: "commands/roadmap.md", line: "live arm needs a Node `@playwright/test` e2e harness", term: "playwright" },
   // services.up may start a daemon; sweap's own local-services mode drives Docker Desktop.
   { file: "playbook/agentic-loop-playbook.md", line: "daemon/Docker-based", term: "Docker" },
   // The UI loop's own screenshot tools (sweap's capture, not the project's e2e runner).

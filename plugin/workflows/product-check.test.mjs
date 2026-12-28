@@ -19,7 +19,7 @@ const PLUGIN = join(HERE, "..");
 const SRC = readFileSync(join(HERE, "product-check.js"), "utf8");
 const pureSrc = SRC.match(/\/\/ PURE-START[^\n]*\n([\s\S]*?)\/\/ PURE-END/);
 assert.ok(pureSrc, "the PURE block markers exist");
-const PURE = new Function(`${pureSrc[1]}; return { parseArgs, lintTasks, rotateTasks, pairsOf, renderTasks, applyVerdicts, majorsToVerify, liveStatus, mergeCoverage, applyDiff, fileAction, armStats, stateCounts, renderReport, notifyText, oneLine };`)();
+const PURE = new Function(`${pureSrc[1]}; return { parseArgs, lintTasks, rotateTasks, pairsOf, renderTasks, applyVerdicts, majorsToVerify, liveStatus, keepLiveFindings, mergeCoverage, applyDiff, fileAction, armStats, stateCounts, renderReport, notifyText, oneLine };`)();
 
 // --- the stub runtime ----------------------------------------------------------
 const SHA = "a".repeat(40), PREV = "b".repeat(40);
@@ -32,7 +32,7 @@ const preflight = (over = {}) => ({
   prev: { sha: "", open: [], closed: [], open_count: 0, cut: [], dropped_goals: [], live_status: "", live_kind: "" },
   ...over,
 });
-const goodC = (findings = [], over = {}) => ({ findings, setup: "s", attempt: "1700000000", port: 3999, canary: { page_served: true, signup: true, mail_read: true }, pairs_run: 4, pairs_total: 4, tasks_run: ["T1", "T2"], tasks_cut: [], not_runnable: [], stopped_early: null, ...over });
+const goodC = (findings = [], over = {}) => ({ findings, setup: "s", attempt: "1700000000", port: 3999, canary: { page_served: true, signup: true, first_step: null, mail_read: true }, pairs_run: 4, pairs_total: 4, tasks_run: ["T1", "T2"], tasks_cut: [], not_runnable: [], stopped_early: null, ...over });
 const allTrue = (prompt) => ({ verdicts: [...prompt.matchAll(/^\[(\d+)\] \((\w+)/gm)].map((m) => ({ index: Number(m[1]), verdict: "true", severity: m[2], evidence: "src/a.ts:1 quoted" })) });
 
 const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
@@ -490,6 +490,107 @@ test("two non-ran live arms in a row, and the final milestone, notify; a missing
   assert.equal(notifyText({ live: sk, prevLive: { status: "ran", kind: "ok" }, notes: [], milestone: "F1" }), null);
   assert.equal(notifyText({ live: { status: "skipped", kind: "no-harness" }, prevLive: { status: "skipped", kind: "no-harness" }, notes: [], milestone: "F1" }), null);
   assert.match(notifyText({ live: { status: "ran" }, prevLive: {}, final: true, notes: [{ action: "direction" }, { action: "none" }], milestone: "F9" }), /F9 is the last milestone: 1 product check note wait/);
+});
+
+// A product with no sign-up is not a broken environment. signup mirrors
+// mail_read: null only when the product has none, and then the first task's first
+// step stands in for it. false always fails; so does null without that step.
+test("the canary: signup null passes only when the first task's first step completed; false always fails", () => {
+  const { liveStatus, keepLiveFindings } = PURE;
+  const gate = { ok: true, kind: "ok" };
+  const arm = (canary) => goodC([F("a finding", "major", { task: "T1" })], { canary: { page_served: true, mail_read: null, ...canary } });
+  const cases = [
+    [{ signup: null, first_step: true }, "ran", 1],
+    [{ signup: null, first_step: false }, "degraded", 0],
+    [{ signup: null }, "degraded", 0],
+    [{ signup: false, first_step: true }, "degraded", 0],
+    [{ signup: true, first_step: null }, "ran", 1],
+  ];
+  for (const [c, status, kept] of cases) {
+    const armC = arm(c);
+    const live = liveStatus(gate, armC);
+    assert.equal(live.status, status, JSON.stringify(c));
+    assert.equal(keepLiveFindings(armC.findings, live, armC, ["T1", "T2"]).kept.length, kept, JSON.stringify(c));
+  }
+  assert.equal(liveStatus(gate, arm({ signup: null, first_step: false })).reason, "canary failed: first_step");
+  // The waiver needs a run behind it, and it is never silent.
+  const NO_SIGNUP = "sign-up: none, the product has no sign-up; the first task's first step completed";
+  assert.deepEqual(liveStatus(gate, arm({ signup: null, first_step: true })), { status: "ran", kind: "ok", reason: NO_SIGNUP });
+  assert.equal(liveStatus(gate, arm({ signup: true })).reason, "", "a real sign-up adds nothing");
+  for (const over of [{ pairs_run: 0, pairs_total: 0, tasks_run: [] }, { pairs_run: 0, tasks_run: ["T1"] }, { pairs_run: 2, tasks_run: [] }]) {
+    const armC = { ...arm({ signup: null, first_step: true }), ...over };
+    const live = liveStatus(gate, armC);
+    assert.equal(live.status, "degraded", JSON.stringify(over));
+    assert.equal(live.reason, "canary failed: first_step", JSON.stringify(over));
+    assert.equal(keepLiveFindings(armC.findings, live, armC, ["T1", "T2"]).kept.length, 0, JSON.stringify(over));
+  }
+  const cut = liveStatus(gate, { ...arm({ signup: null, first_step: true }), stopped_early: { at_task: "T2", why: "server died" } });
+  assert.equal(cut.status, "partial");
+  assert.ok(cut.reason.endsWith(`; ${NO_SIGNUP}`), cut.reason);
+  assert.equal(liveStatus(gate, arm({ signup: false })).reason, "canary failed: signup");
+  assert.equal(liveStatus(gate, arm({ signup: true, page_served: false, mail_read: false })).reason, "canary failed: page_served, mail_read");
+});
+
+test("the canary's words: the first page a user meets, sign-up and mail each null only when the product has none; the gate asks only for what the product keeps and uses", async () => {
+  const CANARY = "the first page a user meets is served; one sign-up completes (null only when the product has no sign-up; then the first task's first step completes); one mail is read (null only when it sends none)";
+  const { calls } = await runCheck();
+  const c = calls.find((x) => x.label === "arm C");
+  assert.ok(c.prompt.includes(`CANARY before any task: ${CANARY}.`), "arm C's prompt");
+  const agent = readFileSync(join(PLUGIN, "agents", "product-live.md"), "utf8").replace(/\s+/g, " ");
+  assert.ok(agent.includes(`Run the canary before any task: ${CANARY}.`), "product-live.md");
+  const canary = c.schema.properties.canary;
+  assert.deepEqual(canary.properties.signup, { type: ["boolean", "null"], description: "null only when the product has no sign-up" });
+  assert.deepEqual(canary.properties.first_step.type, ["boolean", "null"]);
+  assert.ok(canary.required.includes("first_step"));
+  const pre = calls.find((x) => x.label === "preflight").prompt;
+  assert.ok(pre.includes("per-run isolation for the data the product keeps, when it keeps any ("), "gate: isolation only for the data it keeps");
+  assert.ok(pre.includes("fakes for the mail, SMS and billing it uses, when it uses any ("), "gate: fakes only for what it uses");
+});
+
+test("a waived sign-up reaches the report: the live: line says so and its findings stand", async () => {
+  const { bundle, out } = await runCheck({ answers: { "arm C": () => goodC([F("booking page 500s", "major", { task: "T2", how: "seen" })], { canary: { page_served: true, signup: null, first_step: true, mail_read: null } }) } });
+  assert.equal(out.live, "ran");
+  assert.match(bundle.report, /^live: ran \(sign-up: none, the product has no sign-up; the first task's first step completed\)$/m);
+  assert.doesNotMatch(bundle.report, /^open: 0$/m, "the live arm's finding stands");
+});
+
+test("the live arm's own orders ask for a database, mail and fakes only when the product has them", async () => {
+  const { calls } = await runCheck();
+  const c = calls.find((x) => x.label === "arm C").prompt;
+  for (const w of [
+    "When the product keeps data, create the per-run database with the project's own script.",
+    "LIVENESS before each task: the server answers; the database is reachable, when the product keeps data; the mail catcher answers, when it sends mail. A product with no database or no mail has nothing more to probe, and that is never a reason to stop.",
+    "When the product sends mail, read codes and invitations from the mail catcher",
+  ]) assert.ok(c.includes(w), w);
+  assert.doesNotMatch(c, /the database is reachable, the mail catcher answers/);
+  const pre = calls.find((x) => x.label === "preflight");
+  assert.ok(pre.prompt.includes("the database create and drop scripts in list or dry-run mode, when the product keeps data;"), "step 8 dry-runs them only when there are any");
+  assert.match(pre.schema.properties.live.properties.harness.description, /each only when the product keeps data, sends mail, or uses SMS or billing/);
+  const agent = readFileSync(join(PLUGIN, "agents", "product-live.md"), "utf8").replace(/\s+/g, " ");
+  for (const w of [
+    "with its own port, plus its own database and fake mail, SMS and billing for whichever of those the product uses",
+    "**Your own database, your own port, your own addresses** (a database only when the product keeps data, addresses only when it sends mail).",
+    "Run a liveness probe before each task: the server answers; the database is reachable, when the product keeps data; the mail catcher answers, when it sends mail. A product with no database or no mail has nothing more to probe, and that is never a reason to stop.",
+  ]) assert.ok(agent.includes(w), w);
+});
+
+// A check that exists only as a committed report (a fresh host or clone has no
+// status.json) still says what kind of skip it was, so a standing no-harness is
+// never counted as an environment miss.
+test("live_kind is in the report's frontmatter, and the last check's kind falls back to it", async () => {
+  const { bundle } = await runCheck({ answers: { preflight: () => preflight({ live: { ok: false, kind: "no-harness", reason: "no e2e harness", harness: "", port: 0 } }) } });
+  assert.match(bundle.report, /^live: skipped \(no e2e harness\)\nlive_kind: no-harness$/m);
+  const ran = await runCheck();
+  assert.match(ran.bundle.report, /^live: ran\nlive_kind: ok$/m);
+  const { calls } = await runCheck();
+  const pre = calls.find((x) => x.label === "preflight");
+  const FALLBACK = "live_kind from its status.json if there is one, else its report's `live_kind:` frontmatter line (\"\" when neither has one)";
+  assert.ok(pre.prompt.includes(FALLBACK), "step 9 names the frontmatter fallback");
+  assert.equal(pre.schema.properties.prev.properties.live_kind.description, "its status.json live_kind if there is one, else its report's `live_kind:` frontmatter line (\"\" when neither has one)");
+  const { notifyText } = PURE;
+  const now = { status: "skipped", kind: "environment", reason: "docker down" };
+  assert.match(notifyText({ live: now, prevLive: { status: "skipped", kind: "" }, notes: [], milestone: "F2" }) || "", /did not run twice in a row/, "a report with no kind (written before 0.63) still counts as a miss");
+  assert.equal(notifyText({ live: now, prevLive: { status: "skipped", kind: "no-harness" }, notes: [], milestone: "F2" }), null, "a kind read back from the frontmatter is a standing fact, said once");
 });
 
 test("the workflow's prompts and docs never ask a human: it runs unattended", () => {

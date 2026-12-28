@@ -274,6 +274,8 @@ unchanged: a contract label is not a recorded brief for any screen.
    Playwright/webapp-testing tools) — visual grounding is mandatory; never
    self-critique from the code alone. Render it on worst-case data too (a small
    fixture: longest believable value, optional fields missing, counts 0 and 1).
+   A native screen: render it with the platform's own driver; if this host has
+   none, say so in the PR with the reason `ui.skipped` would take.
 3. Critique the screenshot against the multi-dimensional rubric (§5).
 4. Fix and re-render. Stop after ~2–3 cycles (diminishing returns) or when the
    rubric dimensions are clean.
@@ -302,7 +304,8 @@ scores align poorly with human judgment):
 
 These are objective and DO block:
 
-- axe accessibility scan clean.
+- axe accessibility scan clean (in a browser; on native, the platform's own
+  accessibility audit; if the platform has none, say so in the PR).
 - Keyboard/focus reachability + required empty/loading/error states, **proven,
   not just present**: for each state the diff adds or changes, a test that fails
   when it breaks. Where no test layer can observe one, record the manual check in

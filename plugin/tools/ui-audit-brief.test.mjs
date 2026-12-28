@@ -92,3 +92,16 @@ test("the run's docs say a launch is refused on a FAIL, a started milestone's re
   assert.match(book, /once a milestone has started its relaunch is refused only on an `\[agent\]` line/);
   assert.ok(!/resume[^.]*never refused|never strands a live run/.test(book), "the playbook neither advertises resumes nor claims a live run is never stranded");
 });
+
+// 0.63.0: the build loop and the hard gate name the native path without naming
+// a tool. The escape (no driver on this host) is scoped to a native screen, so a
+// web screen still has to be rendered.
+test("ui-design: the axe gate and the render step say what a native screen does, and only a native screen may skip the render", () => {
+  const ui = flat(read("skills", "ui-design", "SKILL.md"));
+  const loop = ui.slice(ui.indexOf("## 4. Tier-1 build loop"), ui.indexOf("## 5. Multi-dimensional rubric"));
+  assert.ok(loop.includes("visual grounding is mandatory; never self-critique from the code alone."), "the web sentence stays");
+  assert.ok(loop.includes("A native screen: render it with the platform's own driver; if this host has none, say so in the PR with the reason `ui.skipped` would take."), "§4 native sentence");
+  assert.equal((loop.match(/say so in the PR/g) || []).length, 1, "one escape, inside the native sentence");
+  const gate = ui.slice(ui.indexOf("## 6. Deterministic hard gate"), ui.indexOf("## 7. Enforcement split"));
+  assert.ok(gate.includes("- axe accessibility scan clean (in a browser; on native, the platform's own accessibility audit; if the platform has none, say so in the PR)."), "§6 axe bullet");
+});

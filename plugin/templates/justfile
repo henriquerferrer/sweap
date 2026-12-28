@@ -2,7 +2,8 @@
 # locally and in CI. Recipe NAMES are the contract the pipeline (CLAUDE.md's
 # sweap config, .github/workflows/*.yml) depends on — keep them stable. Recipe
 # BODIES below are stack-specific stubs: replace every `# <fill in for your
-# stack>` with your project's real command.
+# stack>` with your project's real command. A gate recipe this project honestly
+# has nothing to run for: a body of `true` under `# not applicable: <reason>`.
 # No stack yet? It is the owner's call: /sweap:roadmap asks it (unattended, file a direction note). Never pick one yourself.
 
 set shell := ["bash", "-uc"]

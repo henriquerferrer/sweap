@@ -153,6 +153,35 @@ test("the end of a milestone run and the next kickoff both remind, never ask: de
   assert.match(ms, /never start `\/sweap:demo` from here/);
 });
 
+// Both reminders print only where a demo can run, and both ask the same
+// command at the moment they print: `sweap-film --possible` (demoPossible).
+test("the demo reminders print only when `sweap-film --possible` prints true, asked at the kickoff and again at the run end", () => withDir((root) => {
+  const flat = (t) => t.replace(/\s+/g, " ");
+  const ms = flat(readFileSync(join(PLUGIN, "commands", "milestone.md"), "utf8"));
+  assert.ok(ms.includes("Then run `sweap-film --possible` (a plugin command on the Bash PATH). If the lib names a milestone with `sessions: 0` and `sweap-film --possible` prints `true`, print **one line** before the goal"), "kickoff: both conditions");
+  const book = flat(readFileSync(join(PLUGIN, "playbook", "agentic-loop-playbook.md"), "utf8"));
+  assert.ok(book.includes("When the run finished a milestone (every item under it done) and `sweap-film --possible`, run now, prints `true`, end your report"), "run end: asked again, not remembered");
+  const possible = (cwd, ...args) => {
+    const env = { ...process.env };
+    delete env.CLAUDE_PLUGIN_ROOT;
+    const r = spawnSync(BIN, ["--possible", ...args], { cwd, encoding: "utf8", env });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  spawnSync("git", ["init", "-q"], { cwd: root });
+  mkdirSync(join(root, "e2e"));
+  mkdirSync(join(root, "apps", "api"), { recursive: true });
+  writeFileSync(join(root, "e2e", "package.json"), JSON.stringify({ devDependencies: { "@playwright/test": "1.61.0" } }));
+  spawnSync("git", ["add", "e2e/package.json"], { cwd: root });
+  assert.equal(possible(root), "true\n");
+  assert.equal(possible(join(root, "apps", "api")), "true\n", "from a subdirectory: the sibling package counts");
+  assert.equal(possible(join(root, "apps")), "true\n");
+  assert.equal(possible(PLUGIN, root), "true\n", "the folder argument");
+  spawnSync("git", ["rm", "-q", "--cached", "e2e/package.json"], { cwd: root });
+  assert.equal(possible(root), "false\n");
+  assert.equal(possible(tmpdir()), "false\n", "not a git repository: false, exit 0");
+}));
+
 // /sweap:walkthrough stays available but is never suggested (owner's call,
 // 2026-12-27): only its own command file names it. The board lib's comments
 // document the helpers it calls and are not read by any agent.

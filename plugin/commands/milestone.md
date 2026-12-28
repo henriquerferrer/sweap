@@ -262,8 +262,11 @@ console.log(JSON.stringify({ target: t, stats: lib.sessionStats(sessions) }, nul
 ' "${CLAUDE_PLUGIN_ROOT}/tools/sweap-board.lib.mjs"
 ```
 
-If it names a milestone with `sessions: 0`, print **one line** before the goal,
-next to any runner-retirement line. It is a reminder, not a question:
+Then run `sweap-film --possible` (a plugin command on the Bash PATH). If the lib
+names a milestone with `sessions: 0` and `sweap-film --possible` prints `true`,
+print **one line** before the goal, next to any runner-retirement line. It is a
+reminder, not a question (`false` means the repo holds no e2e package
+`/sweap:demo` can film, so print nothing):
 
 ```
 Reminder: <Mprev> shipped <n> items. /sweap:demo <Mprev> films what it delivered.
