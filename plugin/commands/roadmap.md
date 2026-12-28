@@ -97,11 +97,12 @@ review is asked for:
 
 1. **Decide** — with the human. The order of this command is fixed: decide
    (the stack, when it is asked, is its last question) → cross-check →
-   reconcile → the toolchain PR (only when the stack was asked) → the plan PR.
-   Socratic, ONE question at a time; ground it in the real repo (the backlog — index + item
+   reconcile → the toolchain PR (when the stack question was answered, or one is
+   open) → the plan PR. Socratic, ONE question at a time; ground it in the real repo (the backlog — index + item
    files, the project's core domain modules, prior specs and design docs).
-   Read before you ask: never ask what the repo already answers. Show, don't
-   tell: a question whose options differ in something a product user would see
+   Read before you ask: never ask what the repo already answers (the stack
+   question is the exception: code decides it, step 1's last paragraph). Show,
+   don't tell: a question whose options differ in something a product user would see
    goes on the `explain` skill's live page first, unasked (the skill's "When to
    show" trigger), and every question ends with the **explain** line
    (`/sweap:unblock` step 2).
@@ -206,32 +207,73 @@ review is asked for:
    The UI spot-check itself is a taste call like any other: author it as its own
    `status: attended` item, dependency-free, whose *Done when* is that each
    finding has become a contract clause plus its check — not a prose write-up.
-   **The stack comes last.** Run `sweap-setup stack-state` (a plugin command on
-   the Bash PATH). On `present (<n> files): <paths>` the repo already has a
-   stack: name it in one line from those paths and ask nothing. On `none`, first
-   look for an open toolchain PR (`gh pr list --head sweap/toolchain --state
-   open`): if there is one, the stack was already answered; name it from that
-   PR's body and ask nothing. Otherwise the stack is the LAST decide question,
-   asked after every other one and before any item is drafted: ONE
+   **The stack comes last.** Whether the stack is asked is decided by code, in
+   this order, never by you. First list the toolchain PRs: `gh pr list --head
+   sweap/toolchain --state all --json number,state`. If that command fails (any
+   non-zero exit: offline, signed out, no GitHub remote), stop and report its
+   error. If one is OPEN, the stack was already answered: name it from that PR's
+   body, ask nothing, and see the toolchain rule in step 3, which covers that
+   PR. Otherwise bring this checkout up to date, so a toolchain PR merged since
+   the last run is read: `git fetch origin`, then `git merge --ff-only
+   origin/<default branch>`; if git cannot fast-forward, stop and report its
+   message (never reset, stash or force). A toolchain PR closed without merging
+   means the person rejected that answer: the stack counts as not answered, and
+   the question names the rejected stack. Then run `sweap-setup stack-state` (a
+   plugin command on the Bash PATH), and ask the stack question exactly when its
+   second line starts `ask: yes`. On `ask: no`, the repo already has a stack:
+   name it in one line from the printed paths, or from the justfile recipes when
+   line 1 is `none`, and ask nothing. The stack question is the LAST decide
+   question, asked after every other one and before any item is drafted: ONE
    `AskUserQuestion` whose options are each a whole stack, covering only the
    parts this product needs (language and framework, package manager and repo
    shape, lint and format, hosting only if the product is hosted), with the unit
-   and e2e tools named inside each option, never asked apart. The recommended
-   option comes first, its reason tied to what this decide phase settled about
-   the product; every option names its trade-off, and the question says, as a
-   fact and not a preference, which options keep `/sweap:demo` working (it films
-   through a Playwright e2e package). Each pick says where it came from: the
-   product's need (for a part the product leaves open, what the chosen
+   and e2e tools named inside each option, never asked apart, and every option
+   names a tool for every recipe the second line lists. Read the printed paths
+   and the files git lists only to write the options: the first, recommended
+   option is "Keep <stack> (<paths>)" only when those files hold the product's
+   own code: an app's manifest or build file, or its source, recognised or not.
+   A helper or setup script, a sample or mockup page, a container file, or
+   infrastructure code on its own is not the product's stack: it never becomes a
+   Keep option, and the recommendation comes from the product's needs as for an
+   empty repo. A Keep option names tools only for the recipes still stubbed. A
+   README, CLAUDE.md or other doc may shape the recommendation; it never skips
+   the question. The question text says: "If the repo already is a stack the
+   options miss, answer Other and name it." A recommendation must come from what
+   the repo already holds (a Keep option) or what this decide phase settled
+   about the product (its platform, users, data, hosting), never from habit and
+   never from what sweap itself can run. When there is no Keep option and what
+   was settled singles out a stack, that option comes first, marked recommended,
+   with that reason. When it does not, mark no option recommended, make the
+   options genuinely different stacks that fit what was settled, list them in
+   alphabetical order of their main language (so no stack gets the first place
+   by default), and say in the question that nothing settled so far picks one.
+   The order, in one rule: a Keep option counts as what the repo already
+   settled, so it comes first and is the recommended one; otherwise a stack what
+   this decide phase settled singles out comes first, marked recommended;
+   otherwise none is marked recommended and the options go in alphabetical order
+   of their main language; and "You pick" takes the first option in whichever
+   order applies. Every option names its trade-off, and, inside each option's
+   trade-off only, the question says as a fact which options keep the parts of
+   sweap that run the product working:
+   `/sweap:demo` needs a Node `@playwright/test` 1.61 or newer e2e package
+   against the app on localhost; the product check's
+   live arm needs a Node `@playwright/test` e2e harness of any version; a web
+   app tested another way (another language's port of that library, another
+   browser tool) keeps neither; on other platforms the product check reads the
+   code only and the UI audit records `ui.skipped`. Each pick says where it came
+   from: the product's need (for a part the product leaves open, what the chosen
    framework sets up itself), what the repo already holds, or the person's own
    instructions (a preference they wrote down is theirs: honour it and say so).
    sweap has no preferred tools: never recommend from habit, and never suggest
-   writing preferences down. "You pick" is an answer: take the recommendation
-   and say in the toolchain PR that it was delegated. Any `unknown (…)` output:
-   stop and report the reason it gives.
+   writing preferences down. "You pick" is an answer: take that first option,
+   and say in the toolchain PR that it was delegated and which rule put it
+   first. Any `unknown (…)` output: stop and report the reason it gives.
 2. **Cross-check** — dispatch a fresh-context critic via the
    `milestone-cross-check` skill. Its brief carries the stack decision: the
-   stack the human chose (or "asked; the human delegated: <stack>"), or "the
-   repo already has one: <paths>", so the critic never asks it again. Report ONLY the net-new forks the brainstorm
+   stack the human chose (or "asked; the human delegated: <stack>"), "answered
+   in the open toolchain PR <n>: <stack>", "the repo already has one: <paths>",
+   or "the repo already has one, from its justfile recipes: <recipes>", so the
+   critic never asks it again. Report ONLY the net-new forks the brainstorm
    missed, each with a recommended default. Flag; never rewrite or expand scope.
 3. **Reconcile** — after the human answers the forks, write one item file per
    drafted item under `backlog.dir`,
@@ -251,21 +293,34 @@ review is asked for:
    `sweap-roadmap-lint <file>` on every new item
    file — fix failures before the PR opens (authoring and dispatch share one
    spec gate). All of it lands as one PR through the gate.
-   **When the stack was asked, the toolchain lands first, in its own PR**, on
-   the branch `sweap/toolchain` (a re-run finds it there), opened after
-   reconcile, since a reconcile answer can still change what the product needs.
-   Its body names the chosen stack and where each pick came from. It holds the
-   chosen stack's manifest and lockfile, its lint, typecheck and test config,
-   the justfile recipes, the ci.yml toolchain steps, the framework's own starter
-   file(s) and one real smoke test per recipe it fills, so lint, typecheck,
-   test and e2e go green honestly. No product feature, and no flag that passes
-   on zero tests (`--passWithNoTests`, `--pass-with-no-tests`,
-   `passWithNoTests: true`). Open the plan PR only once it is on main: until
-   then the plan PR's CI runs the stubs and cannot go green. It touches
-   `.github/`, so a human merges it (the plan PR still merges without one,
-   step 4): run `sweap-merge watch <n>`, which checks everything else and then
-   denies with the exact `!` merge line; give the human that line, and once it
-   lands run `sweap-merge watch <n>` again, which sees the merge and cleans up.
+   **When the stack question was answered, or a toolchain PR is open, the
+   toolchain lands first, in its own PR**. When the question was answered in
+   this run (an option, Other, or a delegated "you pick") and stub or missing
+   recipes remain (`sweap-setup check --offline` still prints its `stubs` fact
+   as a WARN), open it on the branch `sweap/toolchain` after reconcile, since a
+   reconcile answer can still change what the product needs. When a
+   `sweap/toolchain` PR is already open (a re-run), push any change this run
+   makes to the toolchain to that PR, never open a second, and wait for it as
+   below. Its body names the answered stack and where each pick came from. It
+   fills the stubbed recipes with the answered stack's tools and adds any gate
+   recipe the justfile lacks. When an Other answer named no tool for a recipe,
+   it uses what the named stack or framework sets up itself, and the PR body
+   lists each such pick as "not named in the answer: <recipe> → <tool>, from
+   <stack>'s own setup": the human merges this PR, so they see every one. There
+   is no second stack question. A gate recipe this product honestly has nothing
+   to run for gets a body of `true` under a comment `# not applicable:
+   <reason>`. It adds only what those recipes need to pass honestly: the stack's
+   manifest and lockfile when the repo has none, the tools' config, the justfile
+   recipes, the ci.yml toolchain steps, the framework's own starter file(s) and
+   one real smoke test per recipe it fills, so lint, typecheck, test and e2e go
+   green honestly. No product feature, and no flag that passes on zero tests
+   (`--passWithNoTests`, `--pass-with-no-tests`, `passWithNoTests: true`). Open
+   the plan PR only once it is on main: until then the plan PR's CI runs the
+   stubs and cannot go green. It touches `.github/`, so a human merges it (the
+   plan PR still merges without one, step 4): run `sweap-merge watch <n>`, which
+   checks everything else and then denies with the exact `!` merge line; give
+   the human that line, and once it lands run `sweap-merge watch <n>` again,
+   which sees the merge and cleans up.
 4. **Merge + clean up** — the direction call is fully spent at reconciliation, so
    take the milestone PR to the end autonomously: watch the gate and **merge on
    green** (CI + the `review` verdict both green; never override `needs-work` —

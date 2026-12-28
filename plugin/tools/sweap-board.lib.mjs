@@ -5,13 +5,15 @@
 // archiveDiscovered() is the one move a discovered note ever receives (into
 // discovered/archive/, with its promotion provenance appended).
 // buildState() itself takes injected git/gh/audit/stranded runners and touches
-// no fs beyond reads.
+// no fs beyond reads. demoPossible() runs two read-only git calls (rev-parse,
+// ls-files).
 // Reads item files with the same flat-frontmatter contract roadmap-lint enforces.
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 
 // Same flat-frontmatter contract as roadmap-lint.sh/audit-gate.sh: `key: value`
 // lines; on a duplicate key the FIRST occurrence wins (their `sed -n ... | head -1`).
@@ -725,6 +727,31 @@ export function resolveTestTarget({ items = [], index = [], sessions = [] } = {}
       : "last complete milestone in index order with no session sheet",
     untested: untested.length,
   };
+}
+
+// Can /sweap:demo film this project at all? A stack fact, never a host one:
+// some package.json git tracks (`git ls-files` reads the index, so a staged file
+// counts; its content is read from the working tree, so a tracked file deleted
+// there does not), at the repo root or in any sub-package, declares
+// @playwright/test in dependencies or devDependencies. The whole repo is read,
+// from its top level, whatever folder the call starts in. Never .tours,
+// node_modules, ffmpeg or the installed version: those are host-local (a fresh
+// clone or another host has none of them), and the demo skill reports them
+// itself when it runs, the declared version too (film.sh refuses below 1.61).
+// Not a git repo, or no such file: false. `sweap-film --possible` prints it, and
+// both demo reminders (the kickoff's and the run end's) print only when it is true.
+export function demoPossible(projectDir) {
+  const run = (dir, args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+  let top, listed;
+  try {
+    top = run(projectDir, ["rev-parse", "--show-toplevel"]).replace(/\n$/, "");
+    listed = run(top, ["ls-files", "-z", "--", "package.json", "*/package.json"]);
+  } catch { return false; }
+  return listed.split("\0").filter((rel) => !/(^|\/)node_modules\//.test(rel)).some((rel) => {
+    let pkg;
+    try { pkg = JSON.parse(readFileSync(join(top, rel), "utf8").replace(/^\uFEFF/, "")); } catch { return false; }
+    return [pkg && pkg.dependencies, pkg && pkg.devDependencies].some((d) => !!d && typeof d === "object" && Object.hasOwn(d, "@playwright/test"));
+  });
 }
 
 // "which MILESTONE is moving, and what stands between it and done". Nothing on

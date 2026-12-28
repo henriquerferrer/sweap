@@ -2,6 +2,9 @@
 # sweap-film — record a project's demo tours into MP4s (the demo skill's recorder).
 #
 #   sweap-film <e2e-package-dir> [playwright filter ...]
+#   sweap-film --possible [dir]   print true or false (exit 0): can /sweap:demo film
+#                                 this repo at all? (tools/sweap-board.lib.mjs
+#                                 demoPossible, read from the repo's top level)
 #
 # A wrapper so a session can call the recorder by name: plugin bin/ is on PATH for
 # enabled plugins, while the skill's own folder path is only known to the model when
@@ -23,4 +26,11 @@ while [ -L "$self" ] && [ "$n" -lt 40 ]; do
 done
 root=$(CDPATH='' cd -P -- "$(dirname "$self")/.." && pwd -P) || exit 1
 
+if [ "${1:-}" = --possible ]; then
+  exec node --input-type=module -e '
+const { pathToFileURL } = await import("node:url");
+const lib = await import(pathToFileURL(process.argv[1]).href);
+console.log(lib.demoPossible(process.argv[2]) ? "true" : "false");
+' "$root/tools/sweap-board.lib.mjs" "${2:-.}"
+fi
 exec /bin/sh "$root/skills/demo/film.sh" "$@"

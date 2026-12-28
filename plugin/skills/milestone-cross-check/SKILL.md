@@ -32,7 +32,8 @@ check against —
   interacts with),
 - the committed test suite (lens 6 greps it),
 - the stack decision from the decide phase (what the human chose, that they
-  delegated it, or that the repo already has one; lens 11 reads it),
+  delegated it, that the open toolchain PR answered it, or that the repo already
+  has one, from its paths or its justfile recipes; lens 11 reads it),
 - for a milestone with product-visible UI: the surface contract, the route
   manifest and the navigation component (lens 10 answers from them).
 
@@ -119,7 +120,7 @@ check against —
     enforcing mechanism — a contract whose clauses are checked by a diff-scoped
     lint rather than by a test enumerating the route inventory will not survive
     the next milestone. (See `docs/research/2026-08-19-cross-screen-consistency.md`.)
-11. **Stack.** Only when the brief records no stack decision AND `sweap-setup stack-state` prints `none`: flag the stack as a fork; recommend from the product's needs, never from habit.
+11. **Stack.** Only when the brief records no stack decision AND `sweap-setup stack-state`'s second line is `ask: yes (…)`: flag the stack as a fork; recommend from the product's needs, never from habit.
 
 ## Output
 

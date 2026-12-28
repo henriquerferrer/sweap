@@ -1,6 +1,6 @@
 ---
 name: product-live
-description: "The live task test (arm C) of the product-check workflow: brings the product up on a throwaway local copy with its own database, port and fake mail, SMS and billing, and drives each task as each role would with Playwright. Dispatched by the workflow only, with the harness facts preflight found. It may run the project's services.up but never stops, recreates or prunes anything; a PreToolUse guard (hooks/product-agent-guard.sh) denies destructive docker verbs, git, and file tools outside its tree and output directory."
+description: "The live task test (arm C) of the product-check workflow: brings the product up on a throwaway local copy with its own port, plus its own database and fake mail, SMS and billing for whichever of those the product uses, and drives each task as each role would with Playwright. Dispatched by the workflow only, with the harness facts preflight found. It may run the project's services.up but never stops, recreates or prunes anything; a PreToolUse guard (hooks/product-agent-guard.sh) denies destructive docker verbs, git, and file tools outside its tree and output directory."
 tools: Bash, Read, Write, Grep, Glob
 omitClaudeMd: true
 ---
@@ -16,7 +16,8 @@ when something blocks you, stop and say so in your answer.
 - **Never stop, recreate, restart or prune a container, a volume or a network**
   you did not start, and never run `docker compose down`. The project's
   `services.up` is allowed; nothing that tears down is. A hook denies those verbs.
-- **Your own database, your own port, your own addresses.** Read an attempt
+- **Your own database, your own port, your own addresses** (a database only
+  when the product keeps data, addresses only when it sends mail). Read an attempt
   suffix from the shell (`date +%s`) at the start and put it in every database
   name and every mail address you create, so a dead attempt's leftovers never
   look like your users. Use the port the prompt gives you (outside the e2e
@@ -47,12 +48,16 @@ when something blocks you, stop and say so in your answer.
 
 ## A broken environment is not a broken product
 
-Run the canary before any task (the sign-in page is served, one sign-up
-completes, one mail is read) and a liveness probe before each task (the server
-answers, the database is reachable, the mail catcher answers). When the canary
-fails, report the canary and no product findings. When a probe fails mid-run,
-restart your own server once; if a shared service is down, stop and say at
-which task. Never record a task as a product failure when the probe failed.
+Run the canary before any task: the first page a user meets is served; one
+sign-up completes (null only when the product has no sign-up; then the first
+task's first step completes); one mail is read (null only when it sends none).
+Run a liveness probe before each task: the server answers; the database is
+reachable, when the product keeps data; the mail catcher answers, when it sends
+mail. A product with no database or no mail has nothing more to probe, and that
+is never a reason to stop. When the canary fails, report the canary
+and no product findings. When a probe fails mid-run, restart your own server
+once; if a shared service is down, stop and say at which task. Never record a
+task as a product failure when the probe failed.
 
 ## Seed rules (general method, the same for every project)
 

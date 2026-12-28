@@ -15,11 +15,13 @@
 //                                   re-runs it from there). Exit 0 on PASS /
 //                                   N/A / DEFERRED / WAIVED, 1 on a FAIL, 2 on an
 //                                   UNKNOWN with no FAIL. Bad usage exits 64.
-//   sweap-setup stack-state         does this repo have a stack yet? One line:
-//                                   `none` or `present (<n> files): <paths>`, exit 0;
-//                                   `unknown (<why>)`, exit 1, outside a git
-//                                   repo. /sweap:roadmap asks the stack only on
-//                                   `none` (see stackState below).
+//   sweap-setup stack-state         does this repo have a stack yet? Two lines:
+//                                   the evidence (`none` or `present (<n> files):
+//                                   <paths>`) and the verdict (`ask: yes (…)` or
+//                                   `ask: no (…)`), exit 0; `unknown (<why>)`
+//                                   alone, exit 1, outside a git repo.
+//                                   /sweap:roadmap asks the stack exactly on
+//                                   `ask: yes` (see stackState below).
 //
 // WHY THIS EXISTS. /sweap:init used to end in a prose checklist. Measured over
 // four observed inits: two skipped the allowlist, one of the two applicable
@@ -129,20 +131,128 @@ export function parseSweapConfig(md) {
 
 export const isPlaceholder = (v) => !v || /^<[^>]*>$/.test(String(v).trim());
 
-// Executable stubs only: a comment that quotes the stub phrase (the templates'
-// own headers do) is documentation, not an unfilled step. The optional
-// services-up/-down stubs echo without `exit 1` and are not counted.
-export function justfileStubs(text) {
-  const found = [];
-  let recipe = null;
-  for (const line of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
-    const r = line.match(/^@?([A-Za-z_][A-Za-z0-9_-]*)(?:\s[^:=]*)?:(?!=)/);
-    if (r) recipe = r[1];
-    const t = line.trim();
-    if (t.startsWith("#")) continue;
-    if (t.includes("<fill in for your stack>") && /\bexit 1\b/.test(t)) found.push(recipe || "?");
+// --- the justfile's gate recipes: one reading for `check` and `stack-state` ---------
+// A recipe header: a name, optional parameters (a default value may hold `=`, so
+// only `:` ends them), then `:` that is not `:=`. Assignments (`x := …`,
+// `export X := …`, `alias t := test`, `set shell := […]`) never match.
+export const RECIPE_HEADER = /^@?([A-Za-z_][A-Za-z0-9_-]*)(?:\s[^:]*)?:(?!=)/;
+const STUB_PHRASE = "<fill in for your stack>";
+// The code of a line: a trailing ` # …` outside quotes is a comment (so a filled
+// line that quotes the old stub in a comment is not a stub).
+const codeOf = (line) => {
+  let q = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === "\\") i++; else if (c === q) q = null; }
+    else if (c === '"' || c === "'") q = c;
+    else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i).trimEnd();
   }
-  return [...new Set(found)];
+  return line;
+};
+// A line that runs nothing real: every command in it (split on && || ; |, quotes
+// blanked first) is an echo or printf, `exit [n]`, `true`, `false` or `:`. An echo
+// that chains a real command (`echo "==> lint" && eslint .`) is real.
+const runsNothing = (code) => code.replace(/^[@-]+/, "").replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, '""')
+  .split(/&&|\|\||;|\|/).map((x) => x.trim()).filter(Boolean)
+  .every((x) => /^(echo|printf)(\s|$)/.test(x) || /^exit(\s+\d+)?$/.test(x) || x === "true" || x === "false" || x === ":");
+// A gate recipe that honestly has nothing to run declares it: a body of exactly
+// `true` (or `@true`) and a comment `# not applicable: <reason, 8+ characters>`.
+const NOT_APPLICABLE = /^#\s*not applicable:\s*(.{8,})$/i;
+// One recipe's own body: "template" (a line still runs the template's `exit 1`
+// stub), "placeholder" (every line runs nothing real: echo-only, `true`, a bare
+// `exit 1`), "filled" (a real command, the declared not-applicable form, or no
+// body at all: then its dependencies decide).
+export function recipeKind(body) {
+  const lines = body.map((l) => l.trim()).filter(Boolean);
+  const comments = lines.filter((l) => l.startsWith("#"));
+  const code = lines.filter((l) => !l.startsWith("#")).map(codeOf).filter(Boolean);
+  if (code.length === 1 && /^@?true$/.test(code[0]) && comments.some((c) => NOT_APPLICABLE.test(c))) return "filled";
+  if (code.some((l) => l.includes(STUB_PHRASE) && /\bexit 1\b/.test(l))) return "template";
+  if (code.length && code.every(runsNothing)) return "placeholder";
+  return "filled";
+}
+// Recipes, aliases and imports of one justfile text.
+function parseJustfileText(text) {
+  const recipes = new Map(), aliases = new Map(), includes = [];
+  let cur = null;
+  for (const line of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
+    const h = line.match(RECIPE_HEADER);
+    if (h) {
+      const rest = line.slice(h[0].length).replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, "").replace(/#.*$/, "");
+      const deps = [...rest.matchAll(/\(\s*([A-Za-z_][\w-]*(?:::[\w-]+)?)[^)]*\)|([A-Za-z_][\w-]*(?:::[\w-]+)?)/g)].map((m) => m[1] || m[2]);
+      cur = { deps, body: [] };
+      if (!recipes.has(h[1])) recipes.set(h[1], cur);
+      continue;
+    }
+    if (/^\S/.test(line)) {
+      cur = null;
+      const a = line.match(/^alias\s+([A-Za-z_][\w-]*)\s*:=\s*([A-Za-z_][\w-]*(?:::[\w-]+)?)/);
+      if (a && !aliases.has(a[1])) aliases.set(a[1], a[2]);
+      const im = line.match(/^import(\?)?\s+(["'])(.+?)\2/);
+      if (im) includes.push({ kind: "import", optional: !!im[1], paths: [im[3]] });
+      const md = line.match(/^mod(\?)?\s+([A-Za-z_][\w-]*)(?:\s+(["'])(.+?)\3)?/);
+      if (md) includes.push({ kind: "mod", optional: !!md[1], paths: md[4] ? [md[4]] : [`${md[2]}.just`, `${md[2]}/mod.just`] });
+      continue;
+    }
+    if (cur && line.trim()) cur.body.push(line);
+  }
+  return { recipes, aliases, includes };
+}
+// A recipe is stubbed when its own body is, or any recipe in its dependency
+// closure is (cycle-safe); a dependency that does not exist fails `just` too.
+function stubbedIn(model, name, seen = new Set()) {
+  const bare = name.includes("::") ? name.split("::").pop() : name;
+  const target = model.aliases.get(bare) || bare;
+  if (seen.has(target)) return null;
+  seen.add(target);
+  const r = model.recipes.get(target);
+  if (!r) return "missing";
+  const k = recipeKind(r.body);
+  if (k !== "filled") return k;
+  for (const d of r.deps) { const x = stubbedIn(model, d, seen); if (x) return x === "missing" ? "placeholder" : x; }
+  return null;
+}
+// The gate recipes of the project's justfile, with every `import` / `import?`
+// (relative to the file that names it, recursively) and every `mod` (name.just
+// or name/mod.just) read in. A required include that cannot be read is
+// reported, never guessed. No justfile: null.
+export function analyzeJustfile(projectDir) {
+  const jf = findJustfile(projectDir);
+  if (!jf) return null;
+  const model = { recipes: new Map(), aliases: new Map() };
+  const unreadable = [];
+  const seen = new Set();
+  const read = (abs, rel) => {
+    if (seen.has(abs)) return true;
+    const text = readText(abs);
+    if (text === null) return false;
+    seen.add(abs);
+    const m = parseJustfileText(text);
+    for (const [k, v] of m.recipes) if (!model.recipes.has(k)) model.recipes.set(k, v);
+    for (const [k, v] of m.aliases) if (!model.aliases.has(k)) model.aliases.set(k, v);
+    for (const inc of m.includes) {
+      const hit = inc.paths.find((p) => read(resolve(dirname(abs), p), join(dirname(rel), p)));
+      if (!hit && !inc.optional) unreadable.push(join(dirname(rel), inc.paths[0]));
+    }
+    return true;
+  };
+  read(join(projectDir, jf), jf);
+  const kinds = GATE_RECIPES.map((g) => [g, stubbedIn(model, g)]);
+  return {
+    justfile: jf,
+    unreadable,
+    missing: kinds.filter(([, k]) => k === "missing").map(([g]) => g),
+    stubs: kinds.filter(([, k]) => k === "template" || k === "placeholder").map(([g]) => g),
+    template: kinds.filter(([, k]) => k === "template").map(([g]) => g),
+  };
+}
+
+// The text-level helpers the check and its tests have always called, on the
+// same reading: recipes whose own body still runs the template's `exit 1` stub
+// (any recipe; the optional services stubs echo without `exit 1`), and gate
+// recipes whose own body runs nothing real. A recipe of dependencies is real.
+export function justfileStubs(text) {
+  return [...parseJustfileText(text).recipes].filter(([, r]) => recipeKind(r.body) === "template").map(([n]) => n);
 }
 
 // just reads `justfile` under any capitalisation, or `.justfile`.
@@ -152,21 +262,10 @@ export function findJustfile(dir) {
   return names.find((n) => n.toLowerCase() === "justfile") || names.find((n) => n.toLowerCase() === ".justfile") || null;
 }
 
-// The gate's recipes whose body does nothing real: every line is an echo,
-// `true` or `:`. A recipe with no body (only dependencies) is real.
 export const GATE_RECIPES = ["lint", "typecheck", "test", "e2e"];
 export function placeholderRecipes(text) {
-  const bodies = new Map();
-  let cur = null;
-  for (const line of String(text || "").replace(/\r\n?/g, "\n").split("\n")) {
-    const h = line.match(/^@?([A-Za-z_][A-Za-z0-9_-]*)(?:\s[^:=]*)?:(?!=)/);
-    if (h) { cur = h[1]; bodies.set(cur, []); continue; }
-    if (/^\S/.test(line)) { cur = null; continue; }
-    const t = line.trim().replace(/^[@-]+/, "");
-    if (cur && t && !t.startsWith("#")) bodies.get(cur).push(t);
-  }
-  return GATE_RECIPES.filter((r) => bodies.has(r) && bodies.get(r).length > 0
-    && bodies.get(r).every((l) => /^(echo|printf)(\s|$)/.test(l) || l === "true" || l === ":"));
+  const { recipes } = parseJustfileText(text);
+  return GATE_RECIPES.filter((g) => recipes.has(g) && recipeKind(recipes.get(g).body) !== "filled");
 }
 
 export function ciYmlStubs(text) {
@@ -693,20 +792,23 @@ export function runCheck({ cwd = process.cwd(), offline = false, gh = makeGh(), 
       ? { fact: "verify", state: "FAIL", tag: "agent", text: `${unfilled.join(", ")} still unset in CLAUDE.md's sweap config. The template defaults are \`just typecheck\`, \`just lint\` and \`just ci-local\`.` }
       : { fact: "verify", state: "PASS", text: "verify.typecheck, verify.lint and verify.e2e are set." });
 
-  const jtext = justfile ? readText(join(proj, justfile)) : null;
-  const jstubs = justfileStubs(jtext);
+  // The same reading as stack-state's verdict (analyzeJustfile), so the two never
+  // disagree about which gate recipes are still stubs.
+  const jg = justfile ? analyzeJustfile(proj) : null;
+  const jstubs = jg ? jg.template : [];
   const cstubs = ciFile ? ciYmlStubs(readText(join(proj, ciFile))) : [];
   const stubParts = [];
   if (jstubs.length) stubParts.push(`${justfile} recipe(s) ${jstubs.join(", ")} still \`exit 1\` on the template stub`);
   if (cstubs.length) stubParts.push(`${ciFile} still has template stubs on line(s) ${cstubs.join(", ")}`);
-  const fakes = placeholderRecipes(jtext);
+  const fakes = jg ? jg.stubs.filter((r) => !jstubs.includes(r)) : [];
+  const gaps = jg ? [jg.missing.length && `${justfile} has no ${jg.missing.join(", ")} recipe(s), and CI runs every gate recipe`, jg.unreadable.length && `${justfile} imports ${jg.unreadable.join(", ")}, which cannot be read`].filter(Boolean) : [];
   // A WARN, never a FAIL (0.61.0). A stub still `exit 1`s, so no PR (CI runs
   // lint, typecheck and test on every one) can merge until the recipes are
   // filled, in a new repo by /sweap:roadmap's toolchain PR: it enforces itself. As a FAIL
   // it made a new project's first run unstartable (the kickoff hook refuses on
   // any FAIL) while its own text said a project with no code keeps the stub.
   if (stubParts.length) facts.push({ fact: "stubs", state: "WARN", text: `${stubParts.join("; ")}. The gate recipe fails on purpose, so no PR can merge until the recipes are filled for this project's stack (in a new repo, /sweap:roadmap's toolchain PR fills them). No stack yet? It is the owner's call: /sweap:roadmap asks it (unattended, file a direction note). Never pick one yourself.` });
-  else if (fakes.length) facts.push({ fact: "stubs", state: "WARN", text: `${justfile} recipe(s) ${fakes.join(", ")} only echo or do nothing, so \`just ${fakes[0]}\` runs nothing real and CI's gate passes without checking anything. Put the stack's real command there.` });
+  else if (fakes.length || gaps.length) facts.push({ fact: "stubs", state: "WARN", text: [fakes.length && `${justfile} recipe(s) ${fakes.join(", ")} only echo or do nothing, so \`just ${fakes[0]}\` runs nothing real and CI's gate passes without checking anything. Put the stack's real command there (or, for a gate with nothing to run, a body of \`true\` under \`# not applicable: <reason>\`).`, ...gaps.map((g) => `${g}.`)].filter(Boolean).join(" ") });
   else facts.push({ fact: "stubs", state: "PASS", text: "no unfilled template stub in the justfile or the CI workflow." });
 
   const ciMissing = ["ci-status.sh", "ci-summary.sh"].filter((f) => !existsSync(join(proj, ".github", "scripts", f)));
@@ -785,8 +887,28 @@ export function runGithub({ cwd = process.cwd(), gh = makeGh() } = {}) {
 //
 // Does this repo have a stack yet? /sweap:roadmap asks the stack (language and
 // framework, package manager and repo shape, lint and format, hosting when the
-// product needs it) as its LAST decide question only when the answer is `none`,
-// and never asks a repo that already has one ("read before you ask").
+// product needs it) as its LAST decide question exactly when the second line
+// says `ask: yes` (and no sweap/toolchain PR is open). The decision is this
+// code's, never the model's: the model only writes the options.
+//
+// Line 1 is the evidence: `none` or `present (<n> files): <paths>`. Line 2 is
+// the verdict, and whenever a justfile exists its gate recipes (lint,
+// typecheck, test, e2e) decide it, whatever line 1 says (analyzeJustfile reads
+// its `import`s and `mod`s too):
+//   `ask: yes (unreadable import: <path>)` when a required include cannot be
+//   read: never `ask: no` on a guess;
+//   `ask: yes (stubs: …; missing: …)` while a gate recipe, or a recipe in its
+//   dependency chain, is a stub (a template line, an echo-only body, a bare
+//   `exit 1`), or a gate recipe is missing (CI runs every one);
+//   `ask: no (recipes filled)` otherwise. A gate with nothing honest to run is
+//   filled by a body of `true` under `# not applicable: <reason>`.
+// A stub is usually a recipe no tool has been chosen for (/sweap:init fills
+// what it can derive from code), so a repo whose files the list below misses,
+// or that holds only incidental files (an infra folder, a notebook), is asked
+// once; and a repo whose recipes are filled, a stack the list misses included
+// (a Gleam app reads `none`), is never asked again, on any milestone.
+// With no justfile at all, line 1 decides: `ask: yes (no stack evidence)` on
+// `none`, `ask: no (stack present)` on `present`. `unknown` prints no verdict.
 //
 // The rule is POSITIVE evidence. A repo reads `present` only when some file git
 // lists (`git ls-files -co --exclude-standard`: tracked or untracked, never
@@ -805,9 +927,9 @@ export function runGithub({ cwd = process.cwd(), gh = makeGh() } = {}) {
 // Everything else that is not evidence is clutter and reads `none`: .DS_Store,
 // prose, images, community files, editor settings, YAML and JSON config.
 //
-// Why lean to `none`: a false `none` costs one extra question the person can
-// answer with "it is already X"; a false `present` silently skips the question
-// and an agent picks the stack itself, the outcome this exists to prevent.
+// Why lean to `none`: line 1 decides only where no gate recipe exists, and
+// there a false `none` costs one question ("it is already X" answers it) while
+// a false `present` skips it, the outcome this exists to prevent.
 // Measured shapes (an empty scaffold, a scaffold plus README and LICENSE, a
 // shell-only plugin, an Xcode app, a polyglot monorepo with no root manifest,
 // uncommitted code, Go and JS repos) all read right; a manifest-at-the-root rule
@@ -833,26 +955,32 @@ const STACK_MANIFESTS = new Set([
   "WORKSPACE", "MODULE.bazel", "BUILD.bazel",
   // containers
   "Dockerfile", "Containerfile",
+  // game engines
+  "project.godot",
 ]);
-const STACK_MANIFEST_PATTERNS = [/^requirements.*\.txt$/, /\.(csproj|fsproj|vbproj|vcxproj|sln|gemspec|cabal)$/, /^Dockerfile\./];
+const STACK_MANIFEST_PATTERNS = [/^requirements.*\.txt$/, /\.(csproj|fsproj|vbproj|vcxproj|sln|gemspec|cabal)$/, /^Dockerfile\./, /\.uproject$/];
 const STACK_SOURCE = new Set([
   "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro", "html", "htm", "css", "scss", "sass", "less",
   "liquid", "njk", "hbs", "ejs", "erb",
   "py", "pyi", "rb", "go", "rs", "java", "kt", "kts", "scala", "groovy", "clj", "cljs", "cljc", "swift", "m", "mm",
   "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cs", "fs", "vb", "php", "ex", "exs", "erl", "hrl", "dart", "lua",
   "pl", "pm", "r", "jl", "hs", "ml", "mli", "elm", "zig", "nim", "cr", "sol", "sh", "bash", "zsh", "fish", "ps1",
+  "gd",
 ]);
 const STACK_XCODE = /\.(xcodeproj|xcworkspace)\//;
+// A Unity project before its first script: the version file every project
+// keeps. A path rule, because manifests match by base name.
+const STACK_UNITY = /(^|\/)ProjectSettings\/ProjectVersion\.txt$/;
 
 // Is this path stack evidence? (Exclusions are applied before this.)
 export function stackEvidence(rel) {
   if (rel.split("/").some((seg) => seg.startsWith("."))) return false;
   const base = rel.slice(rel.lastIndexOf("/") + 1);
-  if (STACK_MANIFESTS.has(base) || STACK_MANIFEST_PATTERNS.some((re) => re.test(base)) || STACK_XCODE.test(rel)) return true;
+  if (STACK_MANIFESTS.has(base) || STACK_MANIFEST_PATTERNS.some((re) => re.test(base)) || STACK_XCODE.test(rel) || STACK_UNITY.test(rel)) return true;
   const dot = base.lastIndexOf(".");
   return dot > 0 && STACK_SOURCE.has(base.slice(dot + 1).toLowerCase());
 }
-const isManifest = (rel) => { const b = rel.slice(rel.lastIndexOf("/") + 1); return STACK_MANIFESTS.has(b) || STACK_MANIFEST_PATTERNS.some((re) => re.test(b)) || STACK_XCODE.test(rel); };
+const isManifest = (rel) => { const b = rel.slice(rel.lastIndexOf("/") + 1); return STACK_MANIFESTS.has(b) || STACK_MANIFEST_PATTERNS.some((re) => re.test(b)) || STACK_XCODE.test(rel) || STACK_UNITY.test(rel); };
 
 function templateFiles(dir, prefix = "") {
   const out = [];
@@ -893,15 +1021,23 @@ export function stackState({ cwd = process.cwd(), root = PLUGIN_ROOT } = {}) {
   try { excluded = stackAllowlist(proj, root); } catch { return { state: "unknown", files: [], line: "unknown (could not read the scaffold's file list from the plugin)", exit: 1 }; }
   // A conflicted path is listed once per stage: count each path once.
   const files = [...new Set(listed.split("\0").filter(Boolean))].filter((f) => !excluded(f) && stackEvidence(f));
-  if (!files.length) return { state: "none", files, line: "none", exit: 0 };
+  const g = analyzeJustfile(proj);
+  const verdict = (present) => {
+    if (!g) return present ? "ask: no (stack present)" : "ask: yes (no stack evidence)";
+    if (g.unreadable.length) return `ask: yes (unreadable import: ${g.unreadable.join(", ")})`;
+    const why = [g.stubs.length && `stubs: ${g.stubs.join(", ")}`, g.missing.length && `missing: ${g.missing.join(", ")}`].filter(Boolean);
+    return why.length ? `ask: yes (${why.join("; ")})` : "ask: no (recipes filled)";
+  };
+  const stubs = g ? g.stubs : [];
+  if (!files.length) return { state: "none", files, stubs, line: "none", ask: verdict(false), exit: 0 };
   const shown = [...files].sort((x, y) => (isManifest(y) - isManifest(x)) || (x.split("/").length - y.split("/").length) || (x < y ? -1 : x > y ? 1 : 0)).slice(0, 5);
   const more = files.length > shown.length ? ", …" : "";
-  return { state: "present", files, line: `present (${files.length} file${files.length === 1 ? "" : "s"}): ${shown.join(", ")}${more}`, exit: 0 };
+  return { state: "present", files, stubs, line: `present (${files.length} file${files.length === 1 ? "" : "s"}): ${shown.join(", ")}${more}`, ask: verdict(true), exit: 0 };
 }
 
 export function runStackState({ cwd = process.cwd(), root = PLUGIN_ROOT } = {}) {
   const r = stackState({ cwd, root });
-  return { lines: [r.line], exit: r.exit, state: r.state, files: r.files };
+  return { lines: r.ask ? [r.line, r.ask] : [r.line], exit: r.exit, state: r.state, files: r.files, ask: r.ask };
 }
 
 const USAGE = `usage: sweap-setup check [--offline]
@@ -910,7 +1046,8 @@ const USAGE = `usage: sweap-setup check [--offline]
 check        one line per setup fact (PASS/FAIL/WARN/UNKNOWN/WAIVED/N/A); exit 1 on any FAIL, else 0
 github       require the audit-gate check where GitHub allows it, and record the outcome;
              exit 0 PASS/N/A/DEFERRED/WAIVED, 1 a FAIL, 2 an UNKNOWN (no FAIL)
-stack-state  \`none\` or \`present (<n> files): <evidence paths>\`, exit 0; \`unknown (<why>)\`, exit 1 (not a git repo)
+stack-state  line 1 \`none\` or \`present (<n> files): <evidence paths>\`, line 2 \`ask: yes (…)\` or \`ask: no (…)\`, exit 0;
+             \`unknown (<why>)\` alone, exit 1 (not a git repo)
 bad usage exits 64
 `;
 

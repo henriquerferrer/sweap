@@ -149,14 +149,31 @@ const majorsToVerify = (findings) => (findings || []).map((f, i) => ({ f, i })).
 //              refused command); the reason says which.
 //   degraded — the canary failed (page not served, no sign-up, no mail read) or
 //              fewer than half the role-task pairs ran: a broken environment,
-//              never a broken product.
+//              never a broken product. Like mail_read, signup is null only when
+//              the product has none; then the first task's first step stands in
+//              for it (first_step must be true, and at least one task must have
+//              run: a waiver with no run behind it is no evidence), and only
+//              false fails outright. The waiver is never silent: the status's
+//              reason says it, so the report's live: line carries it.
 //   partial  — it died or a shared service went down mid-run, after a good canary.
 //   ran      — everything else; budget cuts are listed, not a degradation.
+const NO_SIGNUP = "sign-up: none, the product has no sign-up; the first task's first step completed"
+const tasksRan = (armC) => (Number(armC.pairs_run) || 0) > 0 && Array.isArray(armC.tasks_run) && armC.tasks_run.length > 0
+const canaryFailures = (c, armC) => [
+  c.page_served !== true && 'page_served',
+  c.signup === null ? (c.first_step !== true || !tasksRan(armC)) && 'first_step' : c.signup !== true && 'signup',
+  c.mail_read === false && 'mail_read',
+].filter(Boolean)
 const liveStatus = (gate, armC) => {
+  const r = liveStatusOf(gate, armC)
+  const waived = armC && armC.canary && armC.canary.signup === null && r.status !== 'skipped' && !/^canary failed/.test(r.reason)
+  return waived ? { ...r, reason: r.reason ? `${r.reason}; ${NO_SIGNUP}` : NO_SIGNUP } : r
+}
+const liveStatusOf = (gate, armC) => {
   if (!gate || !gate.ok) return { status: 'skipped', kind: (gate && gate.kind) || 'environment', reason: oneLine((gate && gate.reason) || 'the live arm could not run here', 200) }
   if (!armC) return { status: 'degraded', kind: 'environment', reason: 'the live arm returned nothing and nothing was salvaged' }
   const c = armC.canary || {}
-  const failed = ['page_served', 'signup', 'mail_read'].filter((k) => c[k] === false || (k !== 'mail_read' && c[k] !== true))
+  const failed = canaryFailures(c, armC)
   if (failed.length) return { status: 'degraded', kind: 'environment', reason: `canary failed: ${failed.join(', ')}` }
   const run = Number(armC.pairs_run) || 0, total = Number(armC.pairs_total) || 0
   if (total > 0 && run * 2 < total) return { status: 'degraded', kind: 'environment', reason: `only ${run} of ${total} role-task pairs ran` }
@@ -294,7 +311,7 @@ const keepLiveFindings = (findings, live, armC, taskIds) => {
   const fs = findings || []
   if (!armC) return { kept: fs, dropped: [] }
   const c = armC.canary || {}
-  const canaryFailed = c.page_served !== true || c.signup !== true || c.mail_read === false
+  const canaryFailed = canaryFailures(c, armC).length > 0
   if (canaryFailed) return { kept: [], dropped: fs.map((f) => ({ ...f, dropWhy: 'the canary failed' })) }
   const at = armC.stopped_early && armC.stopped_early.at_task ? (taskIds || []).indexOf(String(armC.stopped_early.at_task)) : -1
   if (at < 0) return { kept: fs, dropped: [] }
@@ -390,7 +407,7 @@ const renderReport = (r) => {
   const line = (p) => `- ${p.key} · ${p.severity} · ${p.cls} · ${p.title} · ${p.where || 'where: see evidence'} · arms ${p.arms.join('+')}${p.worse ? ` · worse (was ${p.was})` : ''}${p.note ? ` · note: ${p.note}` : ''}${p.unmerged ? ' · unmerged' : ''}`
   const section = (title, list) => [`## ${title}`, '', ...(list.length ? list : ['- none']), '']
   const by = (st) => r.problems.filter((p) => p.state === st && p.kind !== 'question').map(line)
-  const live = r.live.status === 'ran' ? 'ran' : `${r.live.status} (${oneLine(r.live.reason, 160)})`
+  const live = r.live.status === 'ran' && !r.live.reason ? 'ran' : `${r.live.status} (${oneLine(r.live.reason, 160)})`
   return [
     '---',
     `milestone: ${oneLine(r.milestone, 40)}`,
@@ -400,6 +417,7 @@ const renderReport = (r) => {
     `tasks: ${r.tasks}`,
     `pairs: ${r.pairs}`,
     `live: ${live}`,
+    `live_kind: ${oneLine(r.live.kind, 20)}`,
     `isolation: ${r.isolation}`,
     `arms: code ${armCell('A')}, structure ${armCell('B')}, live ${armCell('C')}`,
     `introduced: ${c.introduced}`,
@@ -473,7 +491,12 @@ const isolationOf = (types, liveDispatched) => {
 }
 
 // Two non-ran live arms in a row (a missing harness does not count: it is a
-// standing fact, said once) are worth a push: the live arm is the only source of
+// standing fact, said once) are worth a push. A report written before 0.63
+// carries no live_kind: line, so on a host with no status.json for it a
+// standing no-harness reads as kind "" and counts as a miss, once per project
+// at most (the next report carries its kind). Accepted: the push is still true
+// (the arm did not run twice), and old reports hold no signal to tell them apart.
+// The push matters because the live arm is the only source of
 // most data-safety findings. The final milestone has no next kickoff, so it
 // says what waits.
 const notifyText = (r) => {
@@ -559,7 +582,7 @@ const PREFLIGHT = {
         kind: { enum: ['ok', 'no-harness', 'environment', 'permission', 'no-surface'] },
         reason: { type: 'string', description: 'empty when ok; otherwise what is missing and the command that would fix it' },
         services_up: { type: 'string', description: 'the declared services.up command, or ""' },
-        harness: { type: 'string', description: 'everything the live arm needs, spelled out: the e2e package and config path, how its webServer starts the app (command, env), the per-run database create and drop commands the project ships (their exact names), the mail catcher URL and how to filter by address, the fakes for SMS and billing, the hashed e2e port range if the harness declares one, the e2e env vars that turn rate limits off' },
+        harness: { type: 'string', description: 'everything the live arm needs, spelled out: the e2e package and config path, how its webServer starts the app (command, env), the per-run database create and drop commands the project ships (their exact names), the mail catcher URL and how to filter by address, the fakes for SMS and billing (each only when the product keeps data, sends mail, or uses SMS or billing; say which it has none of), the hashed e2e port range if the harness declares one, the e2e env vars that turn rate limits off' },
         port: { type: 'integer', description: 'a free port OUTSIDE the e2e harness\'s hashed range (checked free), or 0 when not ok' },
       },
     },
@@ -574,7 +597,7 @@ const PREFLIGHT = {
         cut: { type: 'array', items: { type: 'string' }, description: 'task ids that report lists as cut' },
         dropped_goals: { type: 'array', items: { type: 'string' }, description: 'the goals under "## Dropped" in the committed tasks.md AND in the newest not-yet-landed state copy, both lists joined' },
         live_status: { type: 'string', description: 'the first word of its live: line, "" when none' },
-        live_kind: { type: 'string', description: 'its status.json live_kind, "" when unknown' },
+        live_kind: { type: 'string', description: 'its status.json live_kind if there is one, else its report\'s `live_kind:` frontmatter line ("" when neither has one)' },
       },
     },
     final: { type: 'boolean', description: 'true when this milestone holds the launch: true item, or no milestone after it in the index has open items' },
@@ -592,8 +615,8 @@ const pre = await callAs('stage',
     `5. CLAIM THIS CHECK: \`sweap-product-check begin dir ${M} <sha> ${A.launched_by !== 'hand'}${A.recheck ? ' --recheck' : ''}\`. It sweeps what a dead earlier attempt of this same check left, writes dir/status.json and dir/live. If it exits 4, another attempt of this check is running: put its message in running and return at once (other fields as far as known).\n` +
     `6. BUILD THE ARMS' TREE: \`mkdir dir/tree && git -C P archive <sha> | tar -x -C dir/tree\` (no .git: the arms get files, never history). Then delete from the tree, and list in excluded: the backlog dir, the backlog file, every directory named audits, discovered, product-checks or sessions, docs/research, .claude/, and every CLAUDE.md, AGENTS.md and CLAUDE.local.md at any depth. Delete every symlink in the tree whose target resolves outside it.\n` +
     `7. SURFACE: "ui" when the tree has product screens a user meets (routes, pages, screens of a web or mobile app), else "none" with the reason (a library, a CLI, a pure API).\n` +
-    `8. THE LIVE ARM'S GATE. ok only when ALL hold: a Playwright (or equivalent) e2e harness that brings the app up locally with throwaway data; per-run isolation from that harness (a database the project's own script creates and drops per run id, never the dev database or one fixed database a run could share); fake mail, SMS and billing (a local mail catcher, fake providers); local pages only, never staging or production; surface is ui. Bring services up exactly as /sweap:milestone's environment pre-flight does: if services.up is declared, \`docker info\`; if that fails on macOS with the docker CLI present, \`open -a Docker\` and poll \`docker info\` every 3 s for up to 90 s; then run services.up. Never stop, recreate or prune anything. Then, for the commands the live arm will need (the database create and drop scripts in list or dry-run mode, \`kill -0 $$\`), run each once harmlessly; a refusal makes kind "permission". kind: "no-harness" when the project has no such harness (a standing fact), "environment" when a service would not come up, "permission" when a command was refused, "no-surface" when surface is none. Pick port: a free port outside the harness's hashed e2e port range when it declares one (check the port and its neighbours are free with lsof).\n` +
-    `9. THE LAST CHECK. Among STATE's other directories with status.json "finished": true, and the reports in <default>'s <backlog.dir>product-checks/ (not tasks.md), take the newest by date then started. From its report: sha (frontmatter), the "## Open findings" lines as open (each line is key · severity · class · kind · hold · title · where; an older line without the kind and hold columns is key · severity · class · title · where), the "## Closed findings" lines as closed, open_count from its \`open:\` frontmatter, the task ids its "## Not runnable or cut" section lists as cut, live_status (first word of its live: line), live_kind from its status.json if there is one. No earlier check: sha "", every list empty, open_count 0. dropped_goals: the "## Dropped" lines of <default>'s <backlog.dir>product-checks/tasks.md (the human's copy) joined with those of the newest state tasks.md whose status.json has no landed_pr. tasks_blob: \`git -C P rev-parse origin/<default>:<backlog.dir>product-checks/tasks.md\` or "". deliberate: the lines under "## Deliberate choices" in the surface contract on origin/<default>.\n` +
+    `8. THE LIVE ARM'S GATE. ok only when ALL hold: a Node \`@playwright/test\` e2e harness (the live arm drives only through it) that brings the app up locally with throwaway data; per-run isolation for the data the product keeps, when it keeps any (a database the project's own script creates and drops per run id, never the dev database or one fixed database a run could share); fakes for the mail, SMS and billing it uses, when it uses any (a local mail catcher, fake providers); local pages only, never staging or production; surface is ui. Bring services up exactly as /sweap:milestone's environment pre-flight does: if services.up is declared, \`docker info\`; if that fails on macOS with the docker CLI present, \`open -a Docker\` and poll \`docker info\` every 3 s for up to 90 s; then run services.up. Never stop, recreate or prune anything. Then, for the commands the live arm will need (the database create and drop scripts in list or dry-run mode, when the product keeps data; \`kill -0 $$\`), run each once harmlessly; a refusal makes kind "permission". kind: "no-harness" when the project has no such harness (a standing fact), "environment" when a service would not come up, "permission" when a command was refused, "no-surface" when surface is none. Pick port: a free port outside the harness's hashed e2e port range when it declares one (check the port and its neighbours are free with lsof).\n` +
+    `9. THE LAST CHECK. Among STATE's other directories with status.json "finished": true, and the reports in <default>'s <backlog.dir>product-checks/ (not tasks.md), take the newest by date then started. From its report: sha (frontmatter), the "## Open findings" lines as open (each line is key · severity · class · kind · hold · title · where; an older line without the kind and hold columns is key · severity · class · title · where), the "## Closed findings" lines as closed, open_count from its \`open:\` frontmatter, the task ids its "## Not runnable or cut" section lists as cut, live_status (first word of its live: line), live_kind from its status.json if there is one, else its report's \`live_kind:\` frontmatter line ("" when neither has one). No earlier check: sha "", every list empty, open_count 0. dropped_goals: the "## Dropped" lines of <default>'s <backlog.dir>product-checks/tasks.md (the human's copy) joined with those of the newest state tasks.md whose status.json has no landed_pr. tasks_blob: \`git -C P rev-parse origin/<default>:<backlog.dir>product-checks/tasks.md\` or "". deliberate: the lines under "## Deliberate choices" in the surface contract on origin/<default>.\n` +
     `10. final: true when ${M} holds an item with \`launch: true\`, or no milestone after ${M} in the backlog index has an item that is not done.\n` +
     `11. docs: the tree-relative paths of the product docs (README, docs/ minus research) and the surface contract, comma separated.\n\n` +
     `Return the JSON. Read no item file, note, audit or earlier report beyond what steps 3 and 9 name.`,
@@ -743,7 +766,7 @@ const LIVE_OUT = {
     setup: { type: 'string', description: 'exactly what was run to set up, with the database name and port' },
     attempt: { type: 'string', description: 'the attempt suffix read from the shell' },
     port: { type: 'integer' },
-    canary: { type: 'object', required: ['page_served', 'signup', 'mail_read'], properties: { page_served: { type: 'boolean' }, signup: { type: 'boolean' }, mail_read: { type: ['boolean', 'null'], description: 'null only when the product sends no mail' } } },
+    canary: { type: 'object', required: ['page_served', 'signup', 'first_step', 'mail_read'], properties: { page_served: { type: 'boolean' }, signup: { type: ['boolean', 'null'], description: 'null only when the product has no sign-up' }, first_step: { type: ['boolean', 'null'], description: 'when signup is null: true when the first task\'s first step completes; null otherwise' }, mail_read: { type: ['boolean', 'null'], description: 'null only when the product sends no mail' } } },
     pairs_run: { type: 'integer' }, pairs_total: { type: 'integer' },
     tasks_run: { type: 'array', items: { type: 'string' } },
     tasks_cut: { type: 'array', items: { type: 'string' } },
@@ -767,10 +790,10 @@ const LIVE_DIR = `${P.dir}/live`
 const METHOD_C =
   `C. LIVE TASK TEST on a throwaway local copy. The tree is ${treeDir}; your log, screenshots and scripts go under ${LIVE_DIR}. The project's harness, as preflight found it:\n${P.live.harness}\n\n` +
   `- CONTINUE, NEVER REDO: if ${LIVE_DIR}/arm-c.log exists, an earlier attempt of this same check died. Run \`sweap-product-check sweep ${P.dir} --keep-tree\` first (it stops what that attempt recorded and drops its database), then set up again and continue after the last task the log marks finished.\n` +
-  `- SET UP: read the attempt suffix from the shell (\`date +%s\`) and use it in every database name and mail address you create (pc_${M.toLowerCase().replace(/[^a-z0-9]/g, '')}_${sha7}_<suffix>). Install dependencies in the tree (the tree has no .git: a project script that calls git fails here, which is an environment limit to report, never a product finding). Create the per-run database with the project's own script. RECORD EVERY RESOURCE the moment you create it, so a later sweep can remove exactly that and nothing else: \`sweap-product-check record ${P.dir} drop <absolute dir to run it from> <the project's drop command with the full database name>\` for the database, and \`sweap-product-check record ${P.dir} pid <pid> <a word from the server's command line>\` for the server you start. Start the app the way the e2e config's webServer does, on port ${P.live.port || '<a free port outside the harness range>'} (strict: a busy port fails instead of moving), with the e2e config's fakes and rate limits off, under \`caffeinate -i\` on macOS, in the background with an explicit timeout (\`timeout 7200\` or the Bash tool's longest background timeout).\n` +
-  `- CANARY before any task: the sign-in page is served; one sign-up completes; one mail is read from the mail catcher (null only when the product sends no mail). A canary that fails means the environment is broken: stop, report it in canary, and report no product findings from it.\n` +
-  `- LIVENESS before each task: the server answers, the database is reachable, the mail catcher answers. A dead server you started: restart it once and log it. A shared service down: stop, set stopped_early {at_task, why}, and never record a task as a product failure when the probe failed.\n` +
-  `- DRIVE with one small Playwright script per task step, headless Chromium from the project's installed @playwright/test. Cookies per user; log console errors and HTTP responses of 400 or above. Read codes and invitations from the mail catcher, filtered by this attempt's addresses; delete nothing from it.\n` +
+  `- SET UP: read the attempt suffix from the shell (\`date +%s\`) and use it in every database name and mail address you create (pc_${M.toLowerCase().replace(/[^a-z0-9]/g, '')}_${sha7}_<suffix>). Install dependencies in the tree (the tree has no .git: a project script that calls git fails here, which is an environment limit to report, never a product finding). When the product keeps data, create the per-run database with the project's own script. RECORD EVERY RESOURCE the moment you create it, so a later sweep can remove exactly that and nothing else: \`sweap-product-check record ${P.dir} drop <absolute dir to run it from> <the project's drop command with the full database name>\` for the database, and \`sweap-product-check record ${P.dir} pid <pid> <a word from the server's command line>\` for the server you start. Start the app the way the e2e config's webServer does, on port ${P.live.port || '<a free port outside the harness range>'} (strict: a busy port fails instead of moving), with the e2e config's fakes and rate limits off, under \`caffeinate -i\` on macOS, in the background with an explicit timeout (\`timeout 7200\` or the Bash tool's longest background timeout).\n` +
+  `- CANARY before any task: the first page a user meets is served; one sign-up completes (null only when the product has no sign-up; then the first task's first step completes); one mail is read (null only when it sends none). A canary that fails means the environment is broken: stop, report it in canary, and report no product findings from it.\n` +
+  `- LIVENESS before each task: the server answers; the database is reachable, when the product keeps data; the mail catcher answers, when it sends mail. A product with no database or no mail has nothing more to probe, and that is never a reason to stop. A dead server you started: restart it once and log it. A shared service down: stop, set stopped_early {at_task, why}, and never record a task as a product failure when the probe failed.\n` +
+  `- DRIVE with one small Playwright script per task step, headless Chromium from the project's installed @playwright/test. Cookies per user; log console errors and HTTP responses of 400 or above. When the product sends mail, read codes and invitations from the mail catcher, filtered by this attempt's addresses; delete nothing from it.\n` +
   `- SEED through the UI as each role would, following the seed rules in your agent definition.\n` +
   `- TEST: start where the user starts and click; never deep-link inside a task. Screenshot every step into ${LIVE_DIR}. Mid-task, refresh, press Back, and open the step's URL directly. Try the destructive actions the task meets (remove, cancel, a conflict with existing data) and note whether there is a confirmation and an undo. Anything not on screen (a message sent, a job queued) is inferred. A flow a fake cannot finish is not runnable: say where it stopped.\n` +
   `- BUDGET: every task once at desktop width, every role at least once, the first five tasks again at 390 px. When time runs short, cut from the end of the list and list the cut task ids.\n` +
