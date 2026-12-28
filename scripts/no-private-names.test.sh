@@ -34,21 +34,10 @@ check 'a clean PR passes' 0 "$(run "$names" 'gh pr create --title ok --body fine
 check 'an inline PR body is denied' 2 "$(run "$names" 'gh pr create --title ok --body "from SecretProject"')"
 
 echo 'ported from secretproject' >"$tmp/body.md"
+echo 'all fine' >"$tmp/clean.md"
 check 'a body file is denied' 2 "$(run "$names" "gh pr create --title ok --body-file $tmp/body.md")"
 
-check 'a push with clean commits passes' 0 "$(run "$names" 'git push origin HEAD')"
-echo 'text' >"$repo/a.txt"
-git -C "$repo" add a.txt
-git -C "$repo" -c user.name=t -c user.email=t@t commit -q -m 'fix for secretproject'
-check 'a commit message on push is denied' 2 "$(run "$names" 'git push origin HEAD')"
-git -C "$repo" update-ref refs/remotes/origin/main HEAD
-
-echo 'secretproject' >"$repo/b.txt"
-git -C "$repo" add b.txt
-git -C "$repo" -c user.name=t -c user.email=t@t commit -q -m clean
-check 'a diff on push is denied' 2 "$(run "$names" 'git push origin HEAD')"
-
-check 'a missing list fails closed' 2 "$(run "$tmp/nope" 'git push origin HEAD')"
+check 'a missing list fails closed' 2 "$(run "$tmp/nope" 'gh pr create --title ok')"
 : >"$tmp/empty"
 check 'an empty list fails closed' 2 "$(run "$tmp/empty" 'gh pr create --title ok')"
 
@@ -111,6 +100,217 @@ check 'an env prefix is checked' 2 "$(run "$names" "GH_HOST=x gh api $ep")"
 check 'a command before gh api is checked' 2 "$(run "$names" "echo hi gh api $ep")"
 check 'a write with no name is still allowed' 0 "$(run "$names" 'gh api -X POST repos/o/r/issues -f title=ok')"
 check 'a write with no list fails closed' 2 "$(run "$tmp/nope" 'gh api -X POST repos/o/r/issues -f title=ok')"
+
+# --- the names list fails closed every way it used to fail open --------------
+printf 'secretproject\nbad(\n' >"$tmp/badre"
+check 'a pattern grep -E cannot compile denies' 2 "$(run "$tmp/badre" 'gh pr create --title secretproject')"
+printf 'secretproject\n\nother\n' >"$tmp/blank"
+check 'a blank line denies' 2 "$(run "$tmp/blank" 'gh pr create --title ok')"
+printf 'secretproject \n' >"$tmp/trail"
+check 'a trailing space denies' 2 "$(run "$tmp/trail" 'gh pr create --title ok')"
+printf 'secretproject\r\n' >"$tmp/crlf"
+check 'a CRLF line denies' 2 "$(run "$tmp/crlf" 'gh pr create --title ok')"
+
+# --- body sources: read what can be read, deny what can't --------------------
+check 'a quoted body-file path is denied (unreadable)' 2 "$(run "$names" "gh pr create --title ok --body-file \"$tmp/clean.md\"")"
+check 'a $VAR body-file path is denied' 2 "$(run "$names" 'gh pr create --title ok --body-file $S/pr.md')"
+check 'a $VAR path written by a heredoc on the line passes' 0 "$(run "$names" "cat > \"\$S/pr.md\" <<'X'
+all fine
+X
+gh pr create --title ok --body-file \"\$S/pr.md\"")"
+check 'that heredoc is still scanned' 2 "$(run "$names" "cat > \"\$S/pr.md\" <<'X'
+from secretproject
+X
+gh pr create --title ok --body-file \"\$S/pr.md\"")"
+check 'stdin with no heredoc is denied' 2 "$(run "$names" 'cat x | gh pr create --title ok --body-file -')"
+check 'stdin from a heredoc passes' 0 "$(run "$names" "gh pr create --title ok --body-file - <<'X'
+fine
+X")"
+check 'a relative body-file path is denied' 2 "$(run "$names" 'gh pr create --title ok --body-file pr.md')"
+mkdir -p "$tmp/home"
+echo 'from secretproject' >"$tmp/home/b.md"
+check 'a ~/ body-file path is read' 2 "$(HOME="$tmp/home" run "$names" 'gh pr create --title ok --body-file ~/b.md')"
+echo 'all fine' >"$tmp/home/ok.md"
+check 'a clean ~/ body-file path passes' 0 "$(HOME="$tmp/home" run "$names" 'gh pr create --title ok --body-file ~/ok.md')"
+check 'a missing plain body-file passes (gh errors itself)' 0 "$(run "$names" "gh pr create --title ok --body-file $tmp/none.md")"
+check 'gh api -F k=@file is read' 2 "$(run "$names" "gh api repos/o/r/issues -F body=@$tmp/body.md")"
+check 'gh api -F k=v is not a file' 0 "$(run "$names" 'gh api -X PATCH repos/o/r -F delete_branch_on_merge=true')"
+check 'gh api --field k=v is not a file' 0 "$(run "$names" 'gh api -X PATCH repos/o/r --field has_wiki=false')"
+check 'gh api --input file is read' 2 "$(run "$names" "gh api -X POST repos/o/r/issues --input $tmp/body.md")"
+check 'gh release --notes-file is read' 2 "$(run "$names" "gh release create v1 --notes-file $tmp/body.md")"
+check 'a plain -F file is still read' 2 "$(run "$names" "gh pr create --title ok -F $tmp/body.md")"
+check 'grep -F -f is not a body source' 0 "$(run "$names" "grep -i -F -f $names x.md; gh pr create --title ok --body fine")"
+
+# --- the trigger ---------------------------------------------------------------
+check 'gh repo edit is checked' 2 "$(run "$names" 'gh repo edit --description "for secretproject"')"
+check 'gh repo create with clean text passes' 0 "$(run "$names" 'gh repo create o/x --public --description ok')"
+
+# --- pushes: the guard checks the pre-push hook is installed --------------------
+# Everything below happens in $tmp: a throwaway repo, a bare remote beside it.
+remote="$tmp/remote.git"
+git init -q --bare "$remote"
+git -C "$repo" remote add origin "$remote"
+git -C "$repo" push -q origin main 2>/dev/null
+git -C "$repo" fetch -q origin
+mkdir -p "$repo/scripts/git-hooks"
+cp "$here/private-names.lib.sh" "$repo/scripts/"
+cp "$here/git-hooks/pre-push" "$repo/scripts/git-hooks/"
+want="$(dirname "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)")/scripts/git-hooks"
+
+check 'a push with no hook installed is denied' 2 "$(run "$names" 'git push origin HEAD')"
+check 'git -C <dir> push is checked too' 2 "$(run "$names" "git -C $repo push origin HEAD")"
+git -C "$repo" config core.hooksPath scripts/git-hooks
+check 'a relative hooksPath is denied, even from the clone root' 2 "$(cd "$repo" && run "$names" 'git push origin HEAD')"
+mkdir -p "$tmp/other-hooks"
+printf '#!/bin/sh\nexit 0\n' >"$tmp/other-hooks/pre-push"
+chmod +x "$tmp/other-hooks/pre-push"
+git -C "$repo" config core.hooksPath "$tmp/other-hooks"
+check 'a hooksPath to another directory is denied' 2 "$(run "$names" 'git push origin HEAD')"
+chmod -x "$repo/scripts/git-hooks/pre-push"
+git -C "$repo" config core.hooksPath "$want"
+check 'a hook that is not executable is denied' 2 "$(run "$names" 'git push origin HEAD')"
+check 'and the reason says the main checkout lacks the hook (no git config loop)' 1 \
+  "$(jq -n --arg c 'git push origin HEAD' '{tool_input:{command:$c}}' |
+    CLAUDE_PROJECT_DIR="$repo" SWEAP_PRIVATE_NAMES="$names" bash "$hook" 2>&1 | grep -c 'has no scripts/git-hooks/pre-push yet')"
+chmod +x "$repo/scripts/git-hooks/pre-push"
+check 'an installed hook lets a push through' 0 "$(run "$names" 'git push origin HEAD')"
+check 'git -C <dir> push passes once installed' 0 "$(run "$names" "git -C $repo push origin HEAD")"
+check 'a heredoc commit then push passes' 0 "$(run "$names" "git commit -q -F - <<'X'
+clean
+X
+git push")"
+# These are only strings handed to the guard; none of them runs.
+for bad in 'git push --no-verify' 'git push --no-ver origin HEAD' 'git -c core.hooksPath=/dev/null push' 'git -c core.hookspath=/dev/null push' 'GIT_CONFIG_PARAMETERS="core.hooksPath=/x" git push'; do
+  check "a push that skips the hook is denied: $bad" 2 "$(run "$names" "$bad")"
+done
+check 'installing the hook in the same call as a push is denied' 2 "$(run "$names" "git config core.hooksPath $want && git push")"
+# "push" only as a word: these name hooksPath or --no-verify but push nothing.
+for ok in 'grep -rn "core.hooksPath\|pre-push" scripts' 'pushd /tmp && git config --get core.hooksPath' 'echo pushed_at --no-verify'; do
+  check "not a push, so not denied: $ok" 0 "$(run "$names" "$ok")"
+done
+# shellcheck disable=SC2088 # a literal ~/ for git to expand
+git -C "$repo" config core.hooksPath '~/git-hooks'
+check 'a ~/ hooksPath counts as installed' 0 "$(HOME="$(dirname "$want")" run "$names" 'git push origin HEAD')"
+git -C "$repo" config core.hooksPath "$want"
+git -C "$repo" worktree add -q -b wtsess "$tmp/wtsess" origin/main
+check 'a session in a worktree is checked against the main checkout' 0 \
+  "$(jq -n --arg c 'git push origin HEAD' '{tool_input:{command:$c}}' |
+    CLAUDE_PROJECT_DIR="$tmp/wtsess" SWEAP_PRIVATE_NAMES="$names" bash "$hook" 2>/dev/null; echo $?)"
+check 'body-file=path is read' 2 "$(run "$names" "gh pr create --title ok --body-file=$tmp/body.md")"
+check 'gh api --field k=@path is read' 2 "$(run "$names" "gh api repos/o/r/issues --field body=@$tmp/body.md")"
+
+# --- the pre-push hook: what is actually pushed (to the bare remote in $tmp) ------
+export SWEAP_PRIVATE_NAMES="$names"
+commit() { git -C "$1" -c user.name=t -c user.email=t@t commit -q "${@:2}"; }
+pushes() { if git -C "$1" push -q "${@:2}" 2>/dev/null; then echo pushed; else echo refused; fi; }
+tip() { git --git-dir="$remote" rev-parse -q --verify "$1" 2>/dev/null || echo none; }
+fresh() { git -C "$repo" checkout -q -b "$1" origin/main; } # a new branch from the remote's main
+
+echo clean >"$repo/c.txt"
+git -C "$repo" add c.txt
+commit "$repo" -m clean
+check 'the hook passes a clean push' pushed "$(pushes "$repo" origin main)"
+git -C "$repo" fetch -q origin
+
+fresh msg
+echo text >"$repo/c2.txt"
+git -C "$repo" add c2.txt
+commit "$repo" -m 'fix for SecretProject'
+check 'the hook refuses a commit message with a name' refused "$(pushes "$repo" origin msg)"
+
+fresh diff
+echo secretproject >"$repo/d.txt"
+git -C "$repo" add d.txt
+commit "$repo" -m clean
+check 'the hook refuses a diff with a name' refused "$(pushes "$repo" origin diff)"
+
+git -C "$repo" worktree add -q -b wt "$tmp/wt" origin/main
+echo secretproject >"$tmp/wt/e.txt"
+git -C "$tmp/wt" add e.txt
+commit "$tmp/wt" -m clean
+check 'the hook refuses a push from a worktree' refused "$(pushes "$tmp/wt" origin wt)"
+check 'the refused branch never reached the remote' none "$(tip refs/heads/wt)"
+
+fresh refname
+check 'the hook refuses a ref name with a name' refused "$(pushes "$repo" origin HEAD:refs/heads/secretproject-x)"
+
+# A force push over a remote tip this clone never fetched: "<remote>..<local>"
+# would fail and let it through. The second clone has no hooks configured
+# (global config is /dev/null), so it can put that tip on the remote.
+other="$tmp/other"
+git clone -q "$remote" "$other"
+echo theirs >"$other/f.txt"
+git -C "$other" add f.txt
+commit "$other" -m theirs
+git -C "$other" push -q origin HEAD:refs/heads/side 2>/dev/null
+fresh side
+echo secretproject >"$repo/g.txt"
+git -C "$repo" add g.txt
+commit "$repo" -m mine
+check 'the hook refuses a force push over an unknown remote tip' refused "$(pushes "$repo" --force origin side)"
+check 'the hook lets a delete through' pushed "$(pushes "$repo" origin --delete side)"
+
+# A name that only the merge resolution adds (in neither parent).
+fresh m1
+echo one >"$repo/h.txt"
+git -C "$repo" add h.txt
+commit "$repo" -m one
+fresh m2
+echo two >"$repo/h.txt"
+git -C "$repo" add h.txt
+commit "$repo" -m two
+git -C "$repo" merge -q m1 >/dev/null 2>&1
+echo 'resolved for secretproject' >"$repo/h.txt"
+git -C "$repo" add h.txt
+commit "$repo" -m 'merge m1'
+check 'the hook refuses a name only the merge resolution adds' refused "$(pushes "$repo" origin m2)"
+
+fresh broken
+echo clean2 >"$repo/i.txt"
+git -C "$repo" add i.txt
+commit "$repo" -m clean
+check 'the hook refuses when the list is broken' refused "$(SWEAP_PRIVATE_NAMES="$tmp/badre" pushes "$repo" origin broken)"
+check 'and passes the same push with a good list' pushed "$(pushes "$repo" origin broken)"
+git -C "$repo" fetch -q origin
+
+fresh trailing
+echo secretproject >"$repo/j.txt"
+git -C "$repo" add j.txt
+commit "$repo" -m clean
+check 'the hook refuses when a trailing space would disable a name' refused "$(SWEAP_PRIVATE_NAMES="$tmp/trail" pushes "$repo" origin trailing)"
+
+fresh body
+echo clean3 >"$repo/k.txt"
+git -C "$repo" add k.txt
+commit "$repo" -m 'subject is clean' -m 'but the body names secretproject'
+check 'the hook reads the whole message, not only the subject' refused "$(pushes "$repo" origin body)"
+
+# Commits another remote holds are still new to the one being pushed to.
+mirror="$tmp/mirror.git"
+git init -q --bare "$mirror"
+git -C "$other" remote add mirror "$mirror"
+git -C "$other" fetch -q origin
+git -C "$other" checkout -q -b viamirror origin/main
+echo secretproject >"$other/l.txt"
+git -C "$other" add l.txt
+commit "$other" -m clean
+git -C "$other" push -q mirror viamirror 2>/dev/null # the second clone has no hooks
+git -C "$repo" remote add mirror "$mirror"
+git -C "$repo" fetch -q mirror
+git -C "$repo" checkout -q -b viamirror mirror/viamirror
+check 'the hook refuses commits only another remote has' refused "$(pushes "$repo" origin viamirror)"
+
+fresh tagged
+echo clean4 >"$repo/m.txt"
+git -C "$repo" add m.txt
+commit "$repo" -m clean
+git -C "$repo" -c user.name=t -c user.email=t@t tag -a v-tag -m 'release for secretproject'
+check 'the hook refuses an annotated tag message with a name' refused "$(pushes "$repo" origin v-tag)"
+
+# A git log that fails (here, an object this clone doesn't have) refuses.
+check 'the hook refuses when git log fails' 1 "$(printf 'refs/heads/x %s refs/heads/x %s\n' 1111111111111111111111111111111111111111 0000000000000000000000000000000000000000 |
+  (cd "$repo" && bash "$here/git-hooks/pre-push" origin "$remote" >/dev/null 2>&1); echo $?)"
+unset SWEAP_PRIVATE_NAMES
 
 echo "no-private-names: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

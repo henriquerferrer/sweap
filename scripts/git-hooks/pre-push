@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154 # $list is set by private-names.lib.sh
+# pre-push — git's own hook: refuses a push whose new commits (diffs and
+# messages) or ref names match a private name. It sees exactly what is pushed,
+# whatever the command looked like: from any worktree, through `git -C`, an
+# alias, odd spacing, or a commit made in the same command as the push. An
+# annotated tag's message counts too.
+# Installed once per clone, with an absolute path so every worktree runs this
+# copy: git config core.hooksPath "<main checkout>/scripts/git-hooks".
+# no-private-names.sh denies a push from Claude Code until that is set.
+set -uo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../private-names.lib.sh
+. "$here/../private-names.lib.sh"
+names_list_ok || exit 1
+
+remote="${1:-}"
+found=""
+# One stdin line per pushed ref: <local ref> <local sha> <remote ref> <remote sha>.
+while read -r lref lsha rref _; do
+  [ -n "${lsha:-}" ] || continue
+  case "$lsha" in *[!0]*) ;; *) continue ;; esac # all zeros: a delete sends no content
+  # Everything this push makes new on the remote it goes to ($1), never
+  # "<remote sha>..": a force push names a remote tip this clone may not have,
+  # and that range fails. Only that remote's refs are excluded: commits another
+  # remote holds are still new here. cc shows text a merge resolution added.
+  if ! out=$(git log -p --format=%B --diff-merges=cc "$lsha" --not "--remotes=$remote"); then
+    echo "pre-push (no-private-names): git log failed for $lref, so this push can't be checked." >&2
+    exit 1
+  fi
+  if [ "$(git cat-file -t "$lsha" 2>/dev/null)" = tag ]; then
+    out="$(git cat-file -p "$lsha")"$'\n'"$out"
+  fi
+  s=0
+  hits=$(printf '%s\n%s\n%s\n' "$lref" "$rref" "$out" | grep -inE -f "$list") || s=$?
+  case "$s" in
+    0) found="$found$hits"$'\n' ;;
+    1) ;;
+    *)
+      echo "pre-push (no-private-names): the name check failed for $lref, so this push can't be checked." >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ -n "$found" ]; then
+  {
+    echo "pre-push (no-private-names): this push would publish a private name. Say \"consumer A/B/C\" or remove it, amend or rewrite the commit, then push again:"
+    printf '%s' "$found" | head -5 | cut -c1-160
+  } >&2
+  exit 1
+fi
+exit 0
