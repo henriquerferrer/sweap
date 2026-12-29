@@ -28,7 +28,7 @@
 # between a branch's green and its merge, so the base rate here is INDEPENDENT of
 # `parallel:` and larger than the 17% co-dispatch rate that demoted coordinator
 # mode. Do not delete this check — or tests d7/d8, which are the only things that
-# catch its removal — on the grounds that parallel runs are now opt-in.
+# catch its removal — on the grounds that parallel runs were removed.
 #
 # Freshness is enforced PROTECTION-INDEPENDENTLY: `mergeStateStatus == BEHIND` is
 # a fast-path deny, but GitHub only reports BEHIND under strict
