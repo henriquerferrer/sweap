@@ -110,9 +110,11 @@ touch any other status. A `[blocked]` item is a *question* awaiting a
    long-lead work that should have been started on day one.
 
 6. **Report what it released.** After the merge, name the items that just
-   became unblocked and are now on the frontier. If a run is in flight, it
-   recomputes the frontier after every merge and will pick them up
-   with nothing further needed; if not, offer to run `/sweap:milestone`.
+   became unblocked and are now on the frontier. A run in flight recomputes
+   the frontier after every merge, but it picks up a released item only when
+   the item is in that run's scope (its milestone, or another milestone's
+   follow-up) and that run has not already tried it. Otherwise, or if no run
+   is in flight, offer to run `/sweap:milestone` once the run has ended.
 
 **What this command never does:** create an attended item, change any other
 item's status, or convert a `[blocked]` item into a hand-off. Hand-offs are

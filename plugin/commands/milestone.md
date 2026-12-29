@@ -232,8 +232,9 @@ goal that cannot be met is worse than spending ten minutes closing the hand-off
 that blocks it.
 
 The gated items become runnable when the hand-off's PR lands; a run in flight
-recomputes its frontier after every merge and picks them up with nothing
-further needed, so the goal can be printed as soon as the answer is recorded.
+recomputes its frontier after every merge and picks them up, as long as they
+are in that run's scope and it has not already tried them, so the goal can be
+printed as soon as the answer is recorded.
 
 Two exits from this, both narrow:
 - **The human declines** (they want the run started anyway, or the hand-off

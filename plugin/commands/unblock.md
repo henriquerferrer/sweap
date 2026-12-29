@@ -112,9 +112,12 @@ a *task* the human performs, not a question; that one is `/sweap:handoff`.
    always.
 
 5. **Report what it released.** After the merge, name the items that just became
-   unblocked and are now on the frontier. If a run is in flight it
-   recomputes the frontier after every merge and will pick them up; if not,
-   offer to run `/sweap:milestone`.
+   unblocked and are now on the frontier. A run in flight recomputes the
+   frontier after every merge, but it picks up an answered item only when the
+   item is in that run's scope (its milestone, or another milestone's
+   follow-up) and that run has not already tried it: an item a run blocked is
+   never retried by the same run. Otherwise, or if no run is in flight, offer
+   to run `/sweap:milestone` once the run has ended.
 
 **What this command never does:** resolve a direction call without the human
 answering in this session; run as part of an unattended run; touch an item that

@@ -1786,11 +1786,7 @@ Running the audit is a deliberate token spend; it is pre-authorized per-run via
 the goal clause above, or triggered manually.
 
 Rationale: loop tightness with machine verification remains the PRIMARY
-throughput lever, and on this backlog it is very nearly the only one. Frontier
-parallelism (next section) recovers CI dead time on genuinely independent items
-— which measured **17%** of transitions in a consumer repo, worth **+9.4% at K = 2**. It
-is opt-in for that reason; a serially-dependent milestone gains nothing from it
-and simply runs the serial loop.
+throughput lever, and on this backlog it is very nearly the only one.
 
 ## One item at a time (serial by design)
 
